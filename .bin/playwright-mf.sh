@@ -70,16 +70,6 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
   mv /tmp/"mfcf.$ym.xml" ~/gd/API/assets/
 done
 
-# 対象ウィンドウ（当月含む13か月）より古い月別ファイルは残さない
-cutoff=$(date -d '12 months ago' +%Y%m)
-for f in ~/gd/API/assets/mfcf.[0-9]*.xml; do
-  [ -e "$f" ] || continue
-  base=$(basename "$f")
-  ym=${base#mfcf.}
-  ym=${ym%.xml}
-  if [ "$ym" \< "$cutoff" ]; then
-    rm -f "$f"
-  fi
-done
+# 月別ファイルは削除しない（遡及取得した過去月分も含め、置いたファイルは保持する）
 
 rm -rf playwright-mf
