@@ -10,8 +10,9 @@ TODAY=$(date +%F)
 # Monthly archives (added 2026-11-10): the last 13 months (current month
 # included; window widened to 13 months on 2026-11-10) must all exist, be updated today, hold at least one item, and
 # contain dates of their own month only.
+month_anchor=$(date +%Y-%m-01)
 for i in 0 1 2 3 4 5 6 7 8 9 10 11 12; do
-  ym=$(date -d "$i months ago" +%Y%m)
+  ym=$(date -d "$month_anchor -$i months" +%Y%m)
   f=$HOME/gd/API/assets/mfcf.$ym.xml
   if [ ! -f "$f" ]; then
     PROBLEMS="$PROBLEMS mfcf-$ym-missing;"
@@ -21,7 +22,7 @@ for i in 0 1 2 3 4 5 6 7 8 9 10 11 12; do
   n=$(grep -c "<item>" "$f" 2>/dev/null)
   n=${n:-0}
   [ "$n" -ge 1 ] || PROBLEMS="$PROBLEMS mfcf-$ym-has-0-items;"
-  mon=$(LC_TIME=C date -d "$i months ago" +%b)
+  mon=$(LC_TIME=C date -d "$month_anchor -$i months" +%b)
   yr=${ym:0:4}
   total=$(grep -o "<pubDate>[^<]*</pubDate>" "$f" 2>/dev/null | wc -l)
   own=$(grep -o "<pubDate>[^<]* $mon $yr [^<]*</pubDate>" "$f" 2>/dev/null | wc -l)

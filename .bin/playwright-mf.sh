@@ -64,9 +64,11 @@ node bs-liability.js | ~/.bin/mf-liability-to-csv.sh ~/gd/API/assets
 node cf.js --month "$(date +%Y-%m)" | MFCF_YEAR="$(date +%Y)" ~/.bin/mfcf-to-rss.sh > /tmp/mfcf.current.xml
 cp /tmp/mfcf.current.xml ~/gd/API/assets/mfcf.$(date +%Y%m).xml
 
+# 月の計算は月初日基準にする（実行日が月末だと "N months ago" が月を飛ばすため）
+month_anchor=$(date +%Y-%m-01)
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-  ym=$(date -d "$i months ago" +%Y%m)
-  node cf.js --month "$(date -d "$i months ago" +%Y-%m)" | MFCF_YEAR="$(date -d "$i months ago" +%Y)" ~/.bin/mfcf-to-rss.sh > /tmp/"mfcf.$ym.xml"
+  ym=$(date -d "$month_anchor -$i months" +%Y%m)
+  node cf.js --month "$(date -d "$month_anchor -$i months" +%Y-%m)" | MFCF_YEAR="$(date -d "$month_anchor -$i months" +%Y)" ~/.bin/mfcf-to-rss.sh > /tmp/"mfcf.$ym.xml"
   mv /tmp/"mfcf.$ym.xml" ~/gd/API/assets/
 done
 
