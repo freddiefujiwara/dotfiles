@@ -10,7 +10,7 @@
 #     (13 monthly files), crossing year boundaries via `date`
 #   - a month whose scrape fails keeps its previous file byte-for-byte
 #     (replace only on success); the run reports failure
-#   - months older than the window are pruned
+#   - months older than the window are kept (backfill history)
 #   - every generated file is well-formed XML whose item pubDates all
 #     belong to the month named by the file
 #
@@ -97,11 +97,11 @@ run_wrapper() {
 }
 
 ym_months_ago() {
-  date -d "$1 months ago" +%Y%m
+  date -d "$(date +%Y-%m-01) -$1 months" +%Y%m
 }
 
 ym_hyphen_months_ago() {
-  date -d "$1 months ago" +%Y-%m
+  date -d "$(date +%Y-%m-01) -$1 months" +%Y-%m
 }
 
 @test "generates exactly the 13-month window of well-formed monthly files" {
@@ -161,16 +161,18 @@ PYEOF
   grep -q 'Stub Tx' "$ASSETS/mfcf.$(ym_months_ago 2).xml"
 }
 
-@test "files older than the 13-month window are pruned" {
+@test "files older than the 13-month window are kept (backfill history)" {
   old_ym="$(ym_months_ago 13)"
   edge_ym="$(ym_months_ago 12)"
   printf 'SENTINEL old %s\n' "$old_ym" >"$ASSETS/mfcf.$old_ym.xml"
   printf 'SENTINEL edge %s\n' "$edge_ym" >"$ASSETS/mfcf.$edge_ym.xml"
+  cp "$ASSETS/mfcf.$old_ym.xml" "$BATS_TEST_TMPDIR/sentinel-old.xml"
 
   run_wrapper
   [ "$STATUS" -eq 0 ]
 
-  [ ! -e "$ASSETS/mfcf.$old_ym.xml" ]
+  # The old month is outside the fetch window, but its file is kept as-is.
+  cmp "$BATS_TEST_TMPDIR/sentinel-old.xml" "$ASSETS/mfcf.$old_ym.xml"
   # The boundary month is inside the window and was regenerated.
   [ -f "$ASSETS/mfcf.$edge_ym.xml" ]
   grep -q 'Stub Tx' "$ASSETS/mfcf.$edge_ym.xml"

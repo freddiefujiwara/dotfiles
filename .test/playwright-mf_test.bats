@@ -35,9 +35,9 @@ setup() {
   [ "$status" -eq 0 ]
 }
 
-@test "playwright-mf.sh prunes months older than the 13-month window" {
+@test "playwright-mf.sh keeps months older than the 13-month window (backfill history)" {
   run grep -F "date -d '12 months ago'" "$SCRIPT"
-  [ "$status" -eq 0 ]
+  [ "$status" -eq 1 ]
 }
 
 @test "playwright-mf.sh does not publish the feed to the nginx docroot" {
