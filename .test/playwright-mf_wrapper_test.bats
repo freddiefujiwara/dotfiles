@@ -34,7 +34,8 @@ setup() {
   chmod +x "$FAKE_HOME/.bin/mfcf-to-rss.sh"
   printf '#!/usr/bin/env bash\ncat >/dev/null\n' >"$FAKE_HOME/.bin/mf-to-csv.sh"
   printf '#!/usr/bin/env bash\ncat >/dev/null\n' >"$FAKE_HOME/.bin/mf-liability-to-csv.sh"
-  chmod +x "$FAKE_HOME/.bin/mf-to-csv.sh" "$FAKE_HOME/.bin/mf-liability-to-csv.sh"
+  printf '#!/usr/bin/env bash\ncat >/dev/null\n' >"$FAKE_HOME/.bin/mf-history-to-csv.sh"
+  chmod +x "$FAKE_HOME/.bin/mf-to-csv.sh" "$FAKE_HOME/.bin/mf-liability-to-csv.sh" "$FAKE_HOME/.bin/mf-history-to-csv.sh"
 
   # Synthetic account list (the real one lives outside the repo).
   printf 'DummyBank@dummy\n' >"$FAKE_HOME/.config/playwright-mf/accounts"
@@ -73,7 +74,7 @@ case "$script" in
     mm="${month:5:2}"
     printf '{"timestamp":"%s-15T00:00:00.000Z","transactions":[{"date":"%s/15(月)","content":"Stub Tx","amount_yen":-100,"account":"Stub Bank","category_main":"Stub","category_sub":"","memo":"","is_transfer":false}]}\n' "$month" "$mm"
     ;;
-  bs-portfolio.js|bs-liability.js)
+  bs-portfolio.js|bs-liability.js|bs-history.js)
     printf '{}'
     ;;
 esac
