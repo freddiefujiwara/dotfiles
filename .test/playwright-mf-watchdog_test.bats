@@ -25,6 +25,11 @@ setup() {
   [ "$status" -eq 0 ]
 }
 
+@test "playwright-mf-watchdog.sh checks the asset history csv" {
+  run grep -F 'bs-history.csv' "$SCRIPT"
+  [ "$status" -eq 0 ]
+}
+
 @test "playwright-mf-watchdog.sh does not check the published feed" {
   run grep -F '/usr/share/nginx' "$SCRIPT"
   [ "$status" -eq 1 ]

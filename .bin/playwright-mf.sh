@@ -58,6 +58,7 @@ sleep 60
 
 node bs-portfolio.js | ~/.bin/mf-to-csv.sh ~/gd/API/assets
 node bs-liability.js | ~/.bin/mf-liability-to-csv.sh ~/gd/API/assets
+node bs-history.js | tee ~/gd/API/assets/bs-history.json | ~/.bin/mf-history-to-csv.sh ~/gd/API/assets
 
 # 入出金は「対象月を絶対指定」で取る。cf.js が見出しと明細の日付を検証し、
 # 対象月と違う月は異常終了するので、ズレた月がそのまま保存されることはない。

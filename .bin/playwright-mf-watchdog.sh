@@ -7,6 +7,16 @@ CSV=$HOME/gd/API/assets/breakdown.csv
 PROBLEMS=""
 TODAY=$(date +%F)
 [ "$(date -r $CSV +%F 2>/dev/null)" = "$TODAY" ] || PROBLEMS="$PROBLEMS csv-not-updated;"
+# Asset history (added 2026-12-02): the full-series CSV must exist, be
+# updated today, and hold at least one data row.
+HISTORY=$HOME/gd/API/assets/bs-history.csv
+if [ ! -f "$HISTORY" ]; then
+  PROBLEMS="$PROBLEMS bs-history-missing;"
+else
+  [ "$(date -r "$HISTORY" +%F 2>/dev/null)" = "$TODAY" ] || PROBLEMS="$PROBLEMS bs-history-not-updated;"
+  hrows=$(($(wc -l < "$HISTORY") - 1))
+  [ "$hrows" -ge 1 ] || PROBLEMS="$PROBLEMS bs-history-has-0-rows;"
+fi
 # Monthly archives (added 2026-11-10): the last 13 months (current month
 # included; window widened to 13 months on 2026-11-10) must all exist, be updated today, hold at least one item, and
 # contain dates of their own month only.
