@@ -24,13 +24,13 @@ setup() {
   [ -f "$TMP_OUTPUT_DIR/bs-history.csv" ]
 }
 
-@test "bs-history.csv has the date column plus one column per amount header" {
+@test "bs-history.csv has the date column plus one column per key" {
   run bash "$SCRIPT" "$TMP_OUTPUT_DIR" < "$FIXTURE"
   [ "$status" -eq 0 ]
   local history_csv="$TMP_OUTPUT_DIR/bs-history.csv"
 
   run head -n 1 "$history_csv"
-  [ "$output" = '"date","合計","預金・現金","株式(現物)"' ]
+  [ "$output" = '"date","total","deposit","stock"' ]
 }
 
 @test "bs-history.csv rows carry the numeric values in header order" {
@@ -54,13 +54,13 @@ setup() {
   [ "$output" = '"2024-06-30",,800,' ]
 }
 
-@test "empty history produces only the header row" {
-  run bash -c "echo '{\"headers\":[\"日付\",\"合計\"],\"history\":[]}' | bash '$SCRIPT' '$TMP_OUTPUT_DIR'"
+@test "empty history produces only the standard header row" {
+  run bash -c "echo '[]' | bash '$SCRIPT' '$TMP_OUTPUT_DIR'"
   [ "$status" -eq 0 ]
   local history_csv="$TMP_OUTPUT_DIR/bs-history.csv"
 
   run cat "$history_csv"
-  [ "$output" = '"date","合計"' ]
+  [ "$output" = '"date","total","deposit","stock","fund","crypto","pension","point"' ]
 }
 
 teardown() {
