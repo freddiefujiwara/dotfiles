@@ -19,8 +19,8 @@ cat > "$TMP"
 
 jq -r '
   (["date", "total", "deposit", "stock", "fund", "crypto", "pension", "point"]) as $preferred
-  | ((([.[] | keys_unsorted] | add // [] | unique) as $all
-      | ($preferred + ($all - $preferred))) as $cols
+  | ([.[] | keys_unsorted] | add // [] | unique) as $all
+  | ($preferred + ($all - $preferred)) as $cols
   | ($cols | @csv),
     (.[] | [.[$cols[]]] | @csv)
 ' "$TMP" > "$OUTDIR/bs-history.csv"
