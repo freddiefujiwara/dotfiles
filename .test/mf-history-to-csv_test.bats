@@ -24,13 +24,13 @@ setup() {
   [ -f "$TMP_OUTPUT_DIR/bs-history.csv" ]
 }
 
-@test "bs-history.csv has the date column plus one column per amount header" {
+@test "bs-history.csv always uses the standard column set" {
   run bash "$SCRIPT" "$TMP_OUTPUT_DIR" < "$FIXTURE"
   [ "$status" -eq 0 ]
   local history_csv="$TMP_OUTPUT_DIR/bs-history.csv"
 
   run head -n 1 "$history_csv"
-  [ "$output" = '"date","合計","預金・現金","株式(現物)"' ]
+  [ "$output" = '"date","total","deposit","stock","fund","crypto","pension","point"' ]
 }
 
 @test "bs-history.csv rows carry the numeric values in header order" {
@@ -39,10 +39,10 @@ setup() {
   local history_csv="$TMP_OUTPUT_DIR/bs-history.csv"
 
   run sed -n '2p' "$history_csv"
-  [ "$output" = '"2024-08-01",1500,1000,500' ]
+  [ "$output" = '"2024-08-01",1500,1000,500,,,,' ]
 
   run sed -n '3p' "$history_csv"
-  [ "$output" = '"2024-07-31",1200,900,300' ]
+  [ "$output" = '"2024-07-31",1200,900,300,,,,' ]
 }
 
 @test "bs-history.csv renders missing amounts as empty fields" {
@@ -51,16 +51,16 @@ setup() {
   local history_csv="$TMP_OUTPUT_DIR/bs-history.csv"
 
   run sed -n '4p' "$history_csv"
-  [ "$output" = '"2024-06-30",,800,' ]
+  [ "$output" = '"2024-06-30",,800,,,,,' ]
 }
 
-@test "empty history produces only the header row" {
-  run bash -c "echo '{\"headers\":[\"日付\",\"合計\"],\"history\":[]}' | bash '$SCRIPT' '$TMP_OUTPUT_DIR'"
+@test "empty history produces only the standard header row" {
+  run bash -c "echo '[]' | bash '$SCRIPT' '$TMP_OUTPUT_DIR'"
   [ "$status" -eq 0 ]
   local history_csv="$TMP_OUTPUT_DIR/bs-history.csv"
 
   run cat "$history_csv"
-  [ "$output" = '"date","合計"' ]
+  [ "$output" = '"date","total","deposit","stock","fund","crypto","pension","point"' ]
 }
 
 teardown() {

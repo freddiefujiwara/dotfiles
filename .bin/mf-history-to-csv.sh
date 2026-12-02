@@ -5,12 +5,11 @@ set -euo pipefail
 #   cat input.json | ./mf-history-to-csv.sh
 #   cat input.json | ./mf-history-to-csv.sh outdir
 #
-# Input: bs-history.js output
-#   { headers: ["日付", "合計", ...],
-#     history: [{ date_text, total_yen, values: { "合計": 123, ... } }] }
+# Input: bs-history.js output (a bare JSON array, one object per row)
+#   [{ "date": "2024-08-01", "total": 1500, "deposit": 1000, ... }]
 #
 # Output:
-#   ./bs-history.csv  (date + one column per amount header, newest first)
+#   ./bs-history.csv  (date + one column per key, newest first)
 
 OUTDIR="${1:-.}"
 mkdir -p "$OUTDIR"
@@ -19,9 +18,11 @@ TMP="$(mktemp)"
 cat > "$TMP"
 
 jq -r '
-  ((.headers // []) - ["日付"]) as $cols
-  | (["date"] + $cols | @csv),
-    ((.history // [])[] | [.date_text] + [.values[$cols[]]] | @csv)
+  (["date", "total", "deposit", "stock", "fund", "crypto", "pension", "point"]) as $preferred
+  | ([.[] | keys_unsorted] | add // [] | unique) as $all
+  | ($preferred + ($all - $preferred)) as $cols
+  | ($cols | @csv),
+    (.[] | [.[$cols[]]] | @csv)
 ' "$TMP" > "$OUTDIR/bs-history.csv"
 
 rm -f "$TMP"
