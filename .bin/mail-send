@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""mail-send - send one mail on behalf of gmail-gas, via the local MTA.
+
+Called by altd via the home API: GET /mail-send/<attempt_id>
+altd splits the request path on '/' first and decodeURIComponent's each
+segment, so the attempt id arrives as exactly one argument ($1).
+
+Pull model: the mail content itself never travels in the URL. This
+script fetches it from gmail-gas with a dedicated token:
+
+    GET <payload_url>?action=ze_payload&attempt=<attempt_id>&token=<token>
+      -> JSON {from, to, cc, subject, message, inReplyTo, references}
+
+and injects it with the local sendmail, so the message leaves from this
+host and is DKIM-signed by OpenDKIM (non_smtpd milter) like any other
+locally submitted mail.
+
+Idempotent: a successfully sent attempt id is recorded in the state
+file and never sent twice; a repeat call prints ALREADY_SENT.
+
+Config (JSON, mode 600): ~/.config/mail-send/config.json
+    {"payload_url": "https://script.google.com/.../exec", "token": "..."}
+State: ~/.local/state/mail-send/sent.tsv (one "<attempt_id>\\t<epoch>" per line)
+
+Env overrides (used by the tests): MAIL_SEND_CONFIG, MAIL_SEND_STATE_DIR,
+MAIL_SEND_SENDMAIL.
+
+Always exits 0 and prints exactly one status line, one of:
+    SENT <attempt_id> / ALREADY_SENT <attempt_id> / ERROR <reason>
+(altd-invoked commands have no HTTP response body; the line lands in
+altd's journal.)
+"""
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+
+HOME = os.path.expanduser("~")
+CONFIG_PATH = os.environ.get(
+    "MAIL_SEND_CONFIG", os.path.join(HOME, ".config", "mail-send", "config.json")
+)
+STATE_DIR = os.environ.get(
+    "MAIL_SEND_STATE_DIR", os.path.join(HOME, ".local", "state", "mail-send")
+)
+SENDMAIL = os.environ.get("MAIL_SEND_SENDMAIL", "/usr/sbin/sendmail")
+ATTEMPT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+FETCH_TIMEOUT = 30
+
+
+def fail(reason):
+    print(f"ERROR {reason}")
+    return 0
+
+
+def load_config():
+    with open(CONFIG_PATH, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    if not cfg.get("payload_url") or not cfg.get("token"):
+        raise ValueError("config missing payload_url/token")
+    return cfg
+
+
+def fetch_payload(cfg, attempt_id):
+    query = urllib.parse.urlencode(
+        {"action": "ze_payload", "attempt": attempt_id, "token": cfg["token"]}
+    )
+    sep = "&" if "?" in cfg["payload_url"] else "?"
+    req = urllib.request.Request(
+        cfg["payload_url"] + sep + query,
+        headers={"User-Agent": "mail-send/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def address_list(value):
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return ", ".join(str(v) for v in value if v)
+    return str(value)
+
+
+def build_message(payload):
+    from_addr = str(payload.get("from") or "")
+    to_addr = address_list(payload.get("to"))
+    cc_addr = address_list(payload.get("cc"))
+    subject = str(payload.get("subject") or "")
+    body = str(payload.get("message") or "")
+    if not from_addr.lower().endswith("@ze.gs"):
+        raise ValueError("from must be a ze.gs address")
+    if not to_addr:
+        raise ValueError("payload missing to")
+    msg = EmailMessage()
+    msg["From"] = from_addr
+    msg["To"] = to_addr
+    if cc_addr:
+        msg["Cc"] = cc_addr
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain="ze.gs")
+    if payload.get("inReplyTo"):
+        msg["In-Reply-To"] = str(payload["inReplyTo"])
+    if payload.get("references"):
+        msg["References"] = str(payload["references"])
+    msg.set_content(body)
+    return msg, from_addr
+
+
+def main(argv):
+    if len(argv) != 2 or not ATTEMPT_RE.match(argv[1]):
+        return fail("bad attempt id")
+    attempt_id = argv[1]
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    state_path = os.path.join(STATE_DIR, "sent.tsv")
+    lock_path = os.path.join(STATE_DIR, "send.lock")
+    with open(lock_path, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sent_ids = set()
+        if os.path.exists(state_path):
+            with open(state_path, encoding="utf-8") as fh:
+                sent_ids = {line.split("\t", 1)[0] for line in fh if line.strip()}
+        if attempt_id in sent_ids:
+            print(f"ALREADY_SENT {attempt_id}")
+            return 0
+        try:
+            cfg = load_config()
+            payload = fetch_payload(cfg, attempt_id)
+            msg, from_addr = build_message(payload)
+        except Exception as ex:  # config / fetch / payload problems
+            return fail(f"{type(ex).__name__}: {ex}")
+        proc = subprocess.run(
+            [SENDMAIL, "-t", "-i", "-f", from_addr],
+            input=msg.as_bytes(),
+            capture_output=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            return fail(f"sendmail rc={proc.returncode}")
+        with open(state_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{attempt_id}\t{int(time.time())}\n")
+        print(f"SENT {attempt_id}")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

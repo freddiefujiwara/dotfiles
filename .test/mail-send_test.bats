@@ -1,0 +1,93 @@
+#!/usr/bin/env bats
+# Tests for the `mail-send` command (pull-type mail sender for gmail-gas).
+#
+# The payload endpoint is a local stub server serving a JSON file the
+# tests can rewrite; sendmail is replaced by a capture script via
+# MAIL_SEND_SENDMAIL. Config and state live under $BATS_TEST_TMPDIR.
+
+setup() {
+  export MAIL_SEND_CONFIG="$BATS_TEST_TMPDIR/config.json"
+  export MAIL_SEND_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  export MAIL_SEND_SENDMAIL="$BATS_TEST_TMPDIR/fake-sendmail"
+  export MAIL_SEND_CAPTURE="$BATS_TEST_TMPDIR/captured.eml"
+  export MAIL_SEND_CALLS="$BATS_TEST_TMPDIR/sendmail.calls"
+  PAYLOAD_FILE="$BATS_TEST_TMPDIR/payload.json"
+  BIN="$(dirname "$BATS_TEST_FILENAME")/../.bin/mail-send"
+
+  cat > "$MAIL_SEND_SENDMAIL" <<'EOF'
+#!/bin/sh
+cat > "$MAIL_SEND_CAPTURE"
+echo x >> "$MAIL_SEND_CALLS"
+exit 0
+EOF
+  chmod +x "$MAIL_SEND_SENDMAIL"
+
+  cat > "$PAYLOAD_FILE" <<'EOF'
+{"from": "rakuten@ze.gs", "to": "someone@example.jp", "cc": "cc@example.jp",
+ "subject": "test subject", "message": "hello body",
+ "inReplyTo": "<orig@example.jp>", "references": "<orig@example.jp>"}
+EOF
+
+  cat > "$BATS_TEST_TMPDIR/stub.py" <<'EOF'
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(os.environ["PAYLOAD_FILE"], "rb") as fh:
+            body = fh.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+HTTPServer(("127.0.0.1", 18799), Handler).serve_forever()
+EOF
+  PAYLOAD_FILE="$PAYLOAD_FILE" python3 "$BATS_TEST_TMPDIR/stub.py" &
+  STUB_PID=$!
+  printf '{"payload_url": "http://127.0.0.1:18799/exec", "token": "test-token"}' \
+    > "$MAIL_SEND_CONFIG"
+}
+
+teardown() {
+  kill "$STUB_PID" 2>/dev/null || true
+}
+
+@test "sends the fetched payload and records the attempt" {
+  run "$BIN" attempt-1
+  [ "$status" -eq 0 ]
+  [ "$output" = "SENT attempt-1" ]
+  grep -q "^From: rakuten@ze.gs" "$MAIL_SEND_CAPTURE"
+  grep -q "^To: someone@example.jp" "$MAIL_SEND_CAPTURE"
+  grep -q "^Cc: cc@example.jp" "$MAIL_SEND_CAPTURE"
+  grep -q "^Subject: test subject" "$MAIL_SEND_CAPTURE"
+  grep -q "^In-Reply-To: <orig@example.jp>" "$MAIL_SEND_CAPTURE"
+  grep -q "attempt-1" "$MAIL_SEND_STATE_DIR/sent.tsv"
+}
+
+@test "a second call for the same attempt does not resend" {
+  "$BIN" attempt-2 >/dev/null
+  run "$BIN" attempt-2
+  [ "$output" = "ALREADY_SENT attempt-2" ]
+  [ "$(wc -l < "$MAIL_SEND_CALLS")" -eq 1 ]
+}
+
+@test "rejects an invalid attempt id without sending" {
+  run "$BIN" "../etc/passwd"
+  [ "$output" = "ERROR bad attempt id" ]
+  [ ! -e "$MAIL_SEND_CALLS" ]
+}
+
+@test "rejects a non-ze.gs From without sending" {
+  cat > "$PAYLOAD_FILE" <<'EOF'
+{"from": "someone@example.com", "to": "a@example.jp", "cc": "",
+ "subject": "x", "message": "y", "inReplyTo": "", "references": ""}
+EOF
+  run "$BIN" attempt-3
+  [[ "$output" == ERROR* ]]
+  [ ! -e "$MAIL_SEND_CALLS" ]
+}
