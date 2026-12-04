@@ -12,6 +12,9 @@ setup() {
   export MAIL_SEND_CAPTURE="$BATS_TEST_TMPDIR/captured.eml"
   export MAIL_SEND_CALLS="$BATS_TEST_TMPDIR/sendmail.calls"
   export REPORT_FILE="$BATS_TEST_TMPDIR/reports.log"
+  export MAIL_SEND_ALIASES="$BATS_TEST_TMPDIR/aliases"
+  printf 'rakuten: fumikazu\noncolo: fumikazu\npostmaster: root\n' \
+    > "$MAIL_SEND_ALIASES"
   PAYLOAD_FILE="$BATS_TEST_TMPDIR/payload.json"
   BIN="$(dirname "$BATS_TEST_FILENAME")/../.bin/mail-send"
 
@@ -108,6 +111,21 @@ EOF
   [[ "$output" == ERROR* ]]
   grep -q '"attempt": "attempt-5"' "$REPORT_FILE"
   grep -q '"status": "failed"' "$REPORT_FILE"
+  grep -q '"reason": "sendmail rc=1"' "$REPORT_FILE"
+  [ ! -e "$MAIL_SEND_STATE_DIR/sent.tsv" ]
+}
+
+@test "reports failed and does not send when the From alias is not registered" {
+  cat > "$PAYLOAD_FILE" <<'EOF'
+{"from": "nosuch@ze.gs", "to": "a@example.jp", "cc": "",
+ "subject": "x", "message": "y", "inReplyTo": "", "references": ""}
+EOF
+  run "$BIN" attempt-6
+  [[ "$output" == ERROR* ]]
+  [ ! -e "$MAIL_SEND_CALLS" ]
+  grep -q '"attempt": "attempt-6"' "$REPORT_FILE"
+  grep -q '"status": "failed"' "$REPORT_FILE"
+  grep -q '"reason": "from_not_registered: nosuch@ze.gs"' "$REPORT_FILE"
   [ ! -e "$MAIL_SEND_STATE_DIR/sent.tsv" ]
 }
 
