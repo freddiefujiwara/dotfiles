@@ -11,6 +11,7 @@ setup() {
   export MAIL_SEND_SENDMAIL="$BATS_TEST_TMPDIR/fake-sendmail"
   export MAIL_SEND_CAPTURE="$BATS_TEST_TMPDIR/captured.eml"
   export MAIL_SEND_CALLS="$BATS_TEST_TMPDIR/sendmail.calls"
+  export REPORT_FILE="$BATS_TEST_TMPDIR/reports.log"
   PAYLOAD_FILE="$BATS_TEST_TMPDIR/payload.json"
   BIN="$(dirname "$BATS_TEST_FILENAME")/../.bin/mail-send"
 
@@ -41,6 +42,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+        with open(os.environ["REPORT_FILE"], "ab") as fh:
+            fh.write(body + b"\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
 
     def log_message(self, *args):
         pass
@@ -76,10 +88,34 @@ teardown() {
   [ "$(wc -l < "$MAIL_SEND_CALLS")" -eq 1 ]
 }
 
+@test "reports sent to gmail-gas after a successful send" {
+  run "$BIN" attempt-4
+  [ "$output" = "SENT attempt-4" ]
+  grep -q '"action": "ze_report"' "$REPORT_FILE"
+  grep -q '"attempt": "attempt-4"' "$REPORT_FILE"
+  grep -q '"status": "sent"' "$REPORT_FILE"
+}
+
+@test "reports failed when sendmail fails, and does not record the attempt" {
+  cat > "$BATS_TEST_TMPDIR/fail-sendmail" <<'EOF'
+#!/bin/sh
+cat > /dev/null
+exit 1
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/fail-sendmail"
+  export MAIL_SEND_SENDMAIL="$BATS_TEST_TMPDIR/fail-sendmail"
+  run "$BIN" attempt-5
+  [[ "$output" == ERROR* ]]
+  grep -q '"attempt": "attempt-5"' "$REPORT_FILE"
+  grep -q '"status": "failed"' "$REPORT_FILE"
+  [ ! -e "$MAIL_SEND_STATE_DIR/sent.tsv" ]
+}
+
 @test "rejects an invalid attempt id without sending" {
   run "$BIN" "../etc/passwd"
   [ "$output" = "ERROR bad attempt id" ]
   [ ! -e "$MAIL_SEND_CALLS" ]
+  [ ! -e "$REPORT_FILE" ]
 }
 
 @test "rejects a non-ze.gs From without sending" {
@@ -90,4 +126,5 @@ EOF
   run "$BIN" attempt-3
   [[ "$output" == ERROR* ]]
   [ ! -e "$MAIL_SEND_CALLS" ]
+  [ ! -e "$REPORT_FILE" ]
 }

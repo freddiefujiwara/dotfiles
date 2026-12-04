@@ -15,11 +15,26 @@ and injects it with the local sendmail, so the message leaves from this
 host and is DKIM-signed by OpenDKIM (non_smtpd milter) like any other
 locally submitted mail.
 
+After the sendmail injection the outcome is reported back to gmail-gas:
+
+    POST <report_url>  {"action": "ze_report", "attempt": <attempt_id>,
+                        "token": <token>, "status": "sent" | "failed"}
+
+'sent' when the injection succeeded, 'failed' when sendmail failed.
+The report is retried a few times; gmail-gas accepts it idempotently
+per attempt. If the payload fetch itself failed there is nothing to
+report (gmail-gas treats the attempt as never fetched). A repeat call
+for an already-sent attempt re-reports 'sent' (also idempotent there).
+
 Idempotent: a successfully sent attempt id is recorded in the state
 file and never sent twice; a repeat call prints ALREADY_SENT.
 
 Config (JSON, mode 600): ~/.config/mail-send/config.json
-    {"payload_url": "https://script.google.com/.../exec", "token": "..."}
+    {"payload_url": "https://script.google.com/.../exec",
+     "report_url":  "https://script.google.com/.../exec",
+     "token": "..."}
+(report_url defaults to payload_url when omitted: same /exec, the
+action field is what differs.)
 State: ~/.local/state/mail-send/sent.tsv (one "<attempt_id>\\t<epoch>" per line)
 
 Env overrides (used by the tests): MAIL_SEND_CONFIG, MAIL_SEND_STATE_DIR,
@@ -81,6 +96,40 @@ def fetch_payload(cfg, attempt_id):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def report(cfg, attempt_id, status):
+    """POST the outcome to gmail-gas; retry a few times. Returns success."""
+    url = cfg.get("report_url") or cfg.get("payload_url")
+    if not url:
+        return False
+    body = json.dumps(
+        {
+            "action": "ze_report",
+            "attempt": attempt_id,
+            "token": cfg["token"],
+            "status": status,
+        }
+    ).encode("utf-8")
+    for delay in (0, 2, 5):
+        if delay:
+            time.sleep(delay)
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "mail-send/1.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+                resp.read()
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def address_list(value):
     if value is None:
         return ""
@@ -129,14 +178,21 @@ def main(argv):
         if os.path.exists(state_path):
             with open(state_path, encoding="utf-8") as fh:
                 sent_ids = {line.split("\t", 1)[0] for line in fh if line.strip()}
-        if attempt_id in sent_ids:
-            print(f"ALREADY_SENT {attempt_id}")
-            return 0
         try:
             cfg = load_config()
+        except Exception:
+            cfg = None
+        if attempt_id in sent_ids:
+            if cfg is not None:
+                report(cfg, attempt_id, "sent")
+            print(f"ALREADY_SENT {attempt_id}")
+            return 0
+        if cfg is None:
+            return fail("config load failed")
+        try:
             payload = fetch_payload(cfg, attempt_id)
             msg, from_addr = build_message(payload)
-        except Exception as ex:  # config / fetch / payload problems
+        except Exception as ex:  # fetch / payload problems: no report
             return fail(f"{type(ex).__name__}: {ex}")
         proc = subprocess.run(
             [SENDMAIL, "-t", "-i", "-f", from_addr],
@@ -145,10 +201,12 @@ def main(argv):
             timeout=60,
         )
         if proc.returncode != 0:
+            report(cfg, attempt_id, "failed")
             return fail(f"sendmail rc={proc.returncode}")
         with open(state_path, "a", encoding="utf-8") as fh:
             fh.write(f"{attempt_id}\t{int(time.time())}\n")
-        print(f"SENT {attempt_id}")
+        reported = report(cfg, attempt_id, "sent")
+        print(f"SENT {attempt_id}" + ("" if reported else " (report failed)"))
         return 0
 
 
