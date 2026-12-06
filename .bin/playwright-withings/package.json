@@ -1,0 +1,11 @@
+{
+  "dependencies": {
+    "playwright": "1.65.2"
+  },
+  "description": "Playwright script that fetches Withings web journal weight measurements and posts them to health-gas.",
+  "license": "ISC",
+  "name": "playwright-withings",
+  "private": true,
+  "type": "commonjs",
+  "version": "1.0.0"
+}

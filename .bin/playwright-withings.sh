@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Daily Withings journal fetch. The Node script lives next to this wrapper
+# in .bin/playwright-withings/; it is synced to a cache directory where
+# npm dependencies and the Playwright browser are installed. Secrets stay
+# in ~/.config/playwright-withings/ (config.json, auth.json, notify-to),
+# never in this repository.
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source_dir="$script_dir/playwright-withings"
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/playwright-withings"
+app_dir="$cache_dir/app"
+config_dir="$HOME/.config/playwright-withings"
+log_file="$HOME/.playwright-withings.log"
+
+mkdir -p "$cache_dir" "$config_dir"
+chmod 700 "$config_dir" 2>/dev/null || true
+
+exec 9>"$cache_dir/run.lock"
+if ! flock -n 9; then
+  echo "$(date -Is) playwright-withings: another run is in progress" >>"$log_file"
+  exit 0
+fi
+
+notify_failure() {
+  local notify_to=""
+  if [[ -f "$config_dir/notify-to" ]]; then
+    notify_to="$(cat "$config_dir/notify-to")"
+  fi
+  if [[ -n "$notify_to" ]] && command -v sendmail >/dev/null 2>&1; then
+    {
+      echo "To: $notify_to"
+      echo "Subject: playwright-withings failed"
+      echo
+      echo "The daily Withings fetch failed. Last log lines:"
+      tail -n 30 "$log_file" 2>/dev/null || true
+    } | sendmail -t || true
+  fi
+}
+
+run() {
+  rm -rf "$app_dir"
+  mkdir -p "$app_dir"
+  cp -a "$source_dir/." "$app_dir/"
+  cd "$app_dir"
+  npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+  npx playwright install chromium
+  node withings.js "$@"
+}
+
+echo "$(date -Is) playwright-withings: start" >>"$log_file"
+if run "$@" >>"$log_file" 2>&1; then
+  echo "$(date -Is) playwright-withings: ok" >>"$log_file"
+else
+  status=$?
+  echo "$(date -Is) playwright-withings: failed (exit $status)" >>"$log_file"
+  notify_failure
+  exit "$status"
+fi
