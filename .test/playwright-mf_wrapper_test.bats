@@ -9,7 +9,8 @@
 #   - the window is the current month plus the past 12 months
 #     (13 monthly files), crossing year boundaries via `date`
 #   - a month whose scrape fails keeps its previous file byte-for-byte
-#     (replace only on success); the run reports failure
+#     (replace only on success); the run reports failure, but the
+#     remaining months are still processed
 #   - months older than the window are kept (backfill history)
 #   - every generated file is well-formed XML whose item pubDates all
 #     belong to the month named by the file
@@ -145,16 +146,15 @@ PYEOF
   printf 'SENTINEL failed month %s\n' "$fail_ym" >"$ASSETS/mfcf.$fail_ym.xml"
   printf 'SENTINEL later month %s\n' "$later_ym" >"$ASSETS/mfcf.$later_ym.xml"
   cp "$ASSETS/mfcf.$fail_ym.xml" "$BATS_TEST_TMPDIR/sentinel-failed.xml"
-  cp "$ASSETS/mfcf.$later_ym.xml" "$BATS_TEST_TMPDIR/sentinel-later.xml"
 
   FAIL_MONTH="$fail_month" run_wrapper
   [ "$STATUS" -ne 0 ]
 
   # The failed month was not overwritten or truncated.
   cmp "$BATS_TEST_TMPDIR/sentinel-failed.xml" "$ASSETS/mfcf.$fail_ym.xml"
-  # Months after the failure were not reached either; their files are
-  # likewise untouched (never replaced by a partial run).
-  cmp "$BATS_TEST_TMPDIR/sentinel-later.xml" "$ASSETS/mfcf.$later_ym.xml"
+  # One month's failure no longer aborts the run: months after the
+  # failure are still reached and regenerated normally.
+  grep -q 'Stub Tx' "$ASSETS/mfcf.$later_ym.xml"
 
   # Months before the failure were regenerated normally.
   current_ym="$(ym_months_ago 0)"

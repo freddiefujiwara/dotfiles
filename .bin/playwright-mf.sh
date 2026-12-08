@@ -62,16 +62,45 @@ node bs-history.js | tee ~/gd/API/assets/bs-history.json | ~/.bin/mf-history-to-
 
 # 入出金は「対象月を絶対指定」で取る。cf.js が見出しと明細の日付を検証し、
 # 対象月と違う月は異常終了するので、ズレた月がそのまま保存されることはない。
+#
+# ~/gd（Driveマウント）への保存は、上書き時に旧ファイルがゴミ箱へ移された
+# 直後に新規作成が Input/output error で失敗し、その月だけ欠損することがある
+# （2026-12-09 に mfcf.202512.xml で発生）。一時名で書き出して内容を検証して
+# から置き換え、失敗時は少し待ってリトライする。
+install_to_assets() {
+  local src=$1 dest=$2 try
+  for try in 1 2 3; do
+    if cp "$src" "$dest.tmp.$$" && cmp -s "$src" "$dest.tmp.$$" \
+      && mv "$dest.tmp.$$" "$dest" && cmp -s "$src" "$dest"; then
+      return 0
+    fi
+    rm -f "$dest.tmp.$$"
+    echo "install_to_assets: attempt $try/3 failed for $dest" >&2
+    sleep 10
+  done
+  return 1
+}
+
+# 1か月の保存失敗で残りの月を巻き込まないよう、失敗月をためて最後にまとめて
+# 異常終了する（EXIT trap の FAILED メールは従来どおり飛ぶ）。
+failed_months=""
+
 node cf.js --month "$(date +%Y-%m)" | MFCF_YEAR="$(date +%Y)" ~/.bin/mfcf-to-rss.sh > /tmp/mfcf.current.xml
-cp /tmp/mfcf.current.xml ~/gd/API/assets/mfcf.$(date +%Y%m).xml
+install_to_assets /tmp/mfcf.current.xml ~/gd/API/assets/mfcf.$(date +%Y%m).xml || failed_months="$failed_months $(date +%Y%m)"
 
 # 月の計算は月初日基準にする（実行日が月末だと "N months ago" が月を飛ばすため）
 month_anchor=$(date +%Y-%m-01)
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
   ym=$(date -d "$month_anchor -$i months" +%Y%m)
-  node cf.js --month "$(date -d "$month_anchor -$i months" +%Y-%m)" | MFCF_YEAR="$(date -d "$month_anchor -$i months" +%Y)" ~/.bin/mfcf-to-rss.sh > /tmp/"mfcf.$ym.xml"
-  mv /tmp/"mfcf.$ym.xml" ~/gd/API/assets/
+  node cf.js --month "$(date -d "$month_anchor -$i months" +%Y-%m)" | MFCF_YEAR="$(date -d "$month_anchor -$i months" +%Y)" ~/.bin/mfcf-to-rss.sh > /tmp/"mfcf.$ym.xml" \
+    && install_to_assets /tmp/"mfcf.$ym.xml" ~/gd/API/assets/mfcf.$ym.xml \
+    || failed_months="$failed_months $ym"
 done
+
+if [ -n "$failed_months" ]; then
+  echo "playwright-mf: failed to save months:$failed_months" >&2
+  exit 1
+fi
 
 # 月別ファイルは削除しない（遡及取得した過去月分も含め、置いたファイルは保持する）
 
