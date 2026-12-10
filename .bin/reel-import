@@ -262,7 +262,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--account', type=account_arg, help='Google account email used for Photos and Drive')
     p.add_argument('--client', help='existing gog OAuth client name, if named')
-    p.add_argument('--gap-minutes', type=gap_arg, default=Decimal(5), help='split at this gap or longer (default 5)')
+    p.add_argument('--gap-minutes', type=gap_arg, default=Decimal(15), help='split at this gap or longer (default 15)')
     p.add_argument('--timezone', default='Asia/Tokyo', help='IANA timezone for today (default Asia/Tokyo)')
     p.add_argument('--folder-id', help='optionally pin the expected Reel folder ID')
     p.add_argument('--open', action='store_true', help='open the Picker in the local default browser')
