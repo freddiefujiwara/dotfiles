@@ -82,10 +82,14 @@ esac
 exit 0
 SH
 
+  printf '#!/usr/bin/env bash
+cat >/dev/null
+' >"$STUBBIN/sendmail"
+  export PLAYWRIGHT_MF_SENDMAIL="$STUBBIN/sendmail"
   printf '#!/usr/bin/env bash\nexit 0\n' >"$STUBBIN/npm"
   printf '#!/usr/bin/env bash\nexit 0\n' >"$STUBBIN/npx"
   printf '#!/usr/bin/env bash\nexit 0\n' >"$STUBBIN/sleep"
-  chmod +x "$STUBBIN/git" "$STUBBIN/node" "$STUBBIN/npm" "$STUBBIN/npx" "$STUBBIN/sleep"
+  chmod +x "$STUBBIN/git" "$STUBBIN/node" "$STUBBIN/npm" "$STUBBIN/npx" "$STUBBIN/sleep" "$STUBBIN/sendmail"
 }
 
 teardown() {
