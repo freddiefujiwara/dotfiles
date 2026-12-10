@@ -9,3 +9,5 @@ if ! command -v bats >/dev/null 2>&1; then
 fi
 
 bats "$script_dir/.test/"
+
+python3 "$script_dir/.test/reel-import_test.py"

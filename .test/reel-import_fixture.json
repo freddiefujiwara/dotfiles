@@ -1,0 +1,12 @@
+{
+  "sessionId": "fixture-session",
+  "nextPageToken": "",
+  "mediaItems": [
+    {"id":"small-gap","createTime":"2026-12-10T11:58:00.001Z","type":"VIDEO","mediaFile":{"filename":"IMG_201.MOV","mediaFileMetadata":{"videoMetadata":{"processingStatus":"READY"}}}},
+    {"id":"photo","createTime":"2026-12-10T12:15:00Z","type":"PHOTO","mediaFile":{"filename":"IMG_203.jpg"}},
+    {"id":"previous-local-day","createTime":"2026-12-09T14:59:59Z","type":"VIDEO","mediaFile":{"filename":"yesterday.mp4","mediaFileMetadata":{"videoMetadata":{"processingStatus":"READY"}}}},
+    {"id":"newest","createTime":"2026-12-10T12:02:00.002Z","type":"VIDEO","mediaFile":{"filename":"IMG_202.MOV","mediaFileMetadata":{"videoMetadata":{"processingStatus":"READY"}}}},
+    {"id":"exact-boundary","createTime":"2026-12-10T11:53:00.001Z","type":"VIDEO","mediaFile":{"filename":"IMG_199.MOV","mediaFileMetadata":{"videoMetadata":{"processingStatus":"READY"}}}},
+    {"id":"invalid","type":"VIDEO","mediaFile":{"filename":"unknown.mp4"}}
+  ]
+}
