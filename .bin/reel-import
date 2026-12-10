@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Preview/import the latest same-day Google Photos video burst with gog."""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+FOLDER = 'application/vnd.google-apps.folder'
+STAMP = re.compile(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$')
+IDENT = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_=-]*$')
+UTC = dt.timezone.utc
+EPOCH = dt.datetime(1970, 1, 1, tzinfo=UTC)
+
+
+class Stop(Exception):
+    pass
+
+
+def account_arg(value):
+    if not re.fullmatch(r'[A-Za-z0-9._+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}', value):
+        raise argparse.ArgumentTypeError('use the full Google account email (not an alias)')
+    return value
+
+
+def gap_arg(value):
+    try:
+        n = Decimal(value)
+        ns = n * 60_000_000_000
+        if not n.is_finite() or not (0 < n <= 1440) or int(ns) < 1:
+            raise ValueError
+        return n
+    except (InvalidOperation, OverflowError, ValueError):
+        raise argparse.ArgumentTypeError('enter a positive number up to 1440 minutes') from None
+
+
+def ident(value, label):
+    if not isinstance(value, str) or not IDENT.fullmatch(value):
+        raise Stop(f'gog returned an invalid {label}.')
+    return value
+
+
+def text(value):
+    return ''.join(c if c.isprintable() else '?' for c in str(value))
+
+
+def expect_object(obj, key):
+    result = obj.get(key)
+    if not isinstance(result, dict):
+        raise Stop(f'gog JSON is missing {key!r}; check that this version supports the documented commands.')
+    return result
+
+
+class Gog:
+    def __init__(self, account, client):
+        self.prefix = ['gog', '--account', account, '--no-input', '--color=never']
+        # Account selection must use configured credentials, not a shell's token override.
+        self.env = {key: value for key, value in os.environ.items() if key != 'GOG_ACCESS_TOKEN'}
+        if client:
+            self.prefix += ['--client', client]
+
+    def call(self, *args, timeout=120, raw=False):
+        cmd = self.prefix + ['--json', *map(str, args)]
+        label = ' '.join(cmd[len(self.prefix) + 1:][:3] if args[0] == 'photos' else args[:2])
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8',
+                               errors='replace', timeout=timeout, check=False, env=self.env)
+        except FileNotFoundError:
+            raise Stop('gog is not installed or not on PATH. See README.md.') from None
+        except subprocess.TimeoutExpired:
+            raise Stop(f'gog {label} timed out.') from None
+        if p.returncode:
+            # Do not echo child diagnostics: they may include private URLs or IDs.
+            raise Stop(f'gog {label} failed (exit {p.returncode}). Check gog version, OAuth scopes '
+                       'and account; with Picker, also check session expiry and video readiness.')
+        if raw:
+            return None
+        try:
+            result = json.loads(p.stdout)
+        except ValueError:
+            raise Stop(f'gog {label} returned invalid JSON.') from None
+        if not isinstance(result, dict):
+            raise Stop(f'gog {label} returned an unexpected JSON shape.')
+        return result
+
+
+@dataclass(frozen=True)
+class Clip:
+    id: str
+    time_ns: int
+    local_time: dt.datetime
+    name: str
+    status: str
+
+    def stem(self):
+        base = Path(self.name.replace('\\', '/').rsplit('/', 1)[-1]).stem
+        base = re.sub(r'[^\w-]+', '_', unicodedata.normalize('NFC', base)).strip('_-')[:48]
+        key = hashlib.sha256(self.id.encode()).hexdigest()[:20]
+        return f"{self.local_time:%Y%m%d_%H%M%S}_{base or 'video'}_{key}"
+
+
+def select_burst(payload, zone, day, gap):
+    items = payload.get('mediaItems')
+    if not isinstance(items, list) or payload.get('nextPageToken'):
+        raise Stop('Picker response is incomplete or has an unexpected shape.')
+    clips, invalid = {}, 0
+    for item in items:
+        if not isinstance(item, dict) or item.get('type') != 'VIDEO':
+            continue
+        try:
+            stamp, fraction, offset = STAMP.fullmatch(item['createTime']).groups()
+            moment = dt.datetime.fromisoformat(stamp + ('+00:00' if offset == 'Z' else offset))
+            local = moment.astimezone(zone)
+            if local.date() != day:
+                continue
+            elapsed = moment.astimezone(UTC) - EPOCH
+            nanos = (elapsed.days * 86400 + elapsed.seconds) * 1_000_000_000
+            nanos += int((fraction or '').ljust(9, '0'))
+            media = item.get('mediaFile') or {}
+            meta = media.get('mediaFileMetadata') or {}
+            video = meta.get('videoMetadata') or {}
+            key = ident(item.get('id'), 'media item ID')
+            clips[key] = Clip(key, nanos, local, str(media.get('filename') or 'video'),
+                              str(video.get('processingStatus') or 'UNKNOWN'))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            invalid += 1
+    ordered = sorted(clips.values(), key=lambda c: (-c.time_ns, c.id))
+    for i in range(1, len(ordered)):
+        if ordered[i-1].time_ns - ordered[i].time_ns >= gap * 60_000_000_000:
+            return ordered[:i], invalid
+    return ordered, invalid
+
+
+def list_drive(gog, parent, query):
+    data = gog.call('drive', 'ls', '--parent', parent, '--query', query, '--max', '100',
+                    '--no-all-drives', '--fields', 'files(id,name),nextPageToken')
+    files = data.get('files')
+    if 'files' not in data or not isinstance(files, (list, type(None))):
+        raise Stop('Unexpected Drive file list.')
+    if data.get('nextPageToken'):
+        raise Stop('Drive returned more matches than expected; no upload performed for this item.')
+    return files or []
+
+
+def folder(gog, parent, name):
+    files = list_drive(gog, parent, f"name = '{name}' and mimeType = '{FOLDER}'")
+    if len(files) != 1:
+        raise Stop(f'Expected exactly one existing {name} folder under the selected parent; found {len(files)}. No folder was created.')
+    return ident(files[0].get('id'), 'Drive folder ID')
+
+
+def destination(gog, expected_id=None):
+    downloads = folder(gog, 'root', 'Downloads')
+    reel = folder(gog, downloads, 'Reel')
+    if expected_id is not None and reel != expected_id:
+        raise Stop('The resolved Reel folder does not match --folder-id.')
+    f = expect_object(gog.call('drive', 'get', reel, '--fields',
+                             'id,name,mimeType,parents,trashed,shared,capabilities(canAddChildren)'), 'file')
+    if (f.get('id') != reel or f.get('name') != 'Reel' or f.get('mimeType') != FOLDER
+            or f.get('parents') != [downloads] or f.get('trashed') is not False
+            or f.get('shared', False) is not False or (f.get('capabilities') or {}).get('canAddChildren') is not True):
+        raise Stop('Drive could not verify a private, writable My Drive / Downloads / Reel. Nothing uploaded.')
+    return reel
+
+
+def choose(clips, one):
+    while True:
+        prompt = 'Number of one READY clip (Enter cancels): ' if one else 'READY clip numbers, comma separated (or all; Enter cancels): '
+        raw = input(prompt).strip()
+        if not raw:
+            return []
+        if raw == 'all' and not one:
+            picked = clips
+        else:
+            try:
+                nums = list(dict.fromkeys(int(n.strip()) for n in raw.split(',')))
+                if not nums or (one and len(nums) != 1) or any(n < 1 or n > len(clips) for n in nums):
+                    raise ValueError
+                picked = [clips[n-1] for n in nums]
+            except ValueError:
+                print('Choose from the numbered entries above.', file=sys.stderr)
+                continue
+        if any(c.status != 'READY' for c in picked):
+            print('At least one chosen clip is not READY. Select only READY entries or retry later.', file=sys.stderr)
+            continue
+        return picked
+
+
+def video_format(path):
+    # Picker supplies the source filename, which may not match the transcoded bytes.
+    with path.open('rb') as file:
+        header = file.read(16)
+    if len(header) == 16 and header[4:8] == b'ftyp':
+        if header[8:12] == b'qt  ':
+            return '.mov', 'video/quicktime'
+        if header[8:12] in {b'isom', b'iso2', b'iso4', b'iso5', b'iso6', b'mp41', b'mp42', b'avc1', b'dash', b'M4V ', b'MSNV'}:
+            return '.mp4', 'video/mp4'
+    raise Stop('Downloaded video is not a recognized MP4/MOV container. It was not uploaded.')
+
+
+def upload(gog, session, reel, clips):
+    count = skipped = 0
+    for clip in clips:
+        stem = clip.stem()
+        # The stem includes a stable Picker ID hash, not a private URL or the ID itself.
+        names = f"(name = '{stem}.mp4' or name = '{stem}.mov')"
+        if list_drive(gog, reel, names):
+            print(f'Skipped existing file for {text(clip.name)}.')
+            skipped += 1
+            continue
+        with tempfile.TemporaryDirectory(prefix='reel-import-') as tmp:
+            local = Path(tmp) / 'clip.bin'
+            gog.call('photos', 'picker', 'download', session, clip.id, '--out', local, raw=True, timeout=900)
+            ext, mime = video_format(local)
+            name = stem + ext
+            size = local.stat().st_size
+            if list_drive(gog, reel, names):
+                print(f'Skipped existing file for {text(clip.name)}.')
+                skipped += 1
+                continue
+            try:
+                created = expect_object(gog.call('drive', 'upload', local, '--parent', reel,
+                                                 '--name', name, '--mime-type', mime, timeout=1800), 'file')
+                fid = ident(created.get('id'), 'uploaded Drive file ID')
+                info = expect_object(gog.call('drive', 'get', fid, '--fields',
+                                              'id,name,parents,size,mimeType,trashed,webViewLink'), 'file')
+                if (info.get('id') != fid or info.get('name') != name or info.get('parents') != [reel]
+                        or str(info.get('size')) != str(size) or info.get('mimeType') != mime
+                        or info.get('trashed') is not False):
+                    raise Stop('Drive readback did not match the file, size, type and destination.')
+            except Stop as e:
+                raise Stop(f'{e} Upload state for {name} is uncertain. Check Downloads/Reel before rerunning; '
+                           f'verified earlier in this run: {count}.') from None
+            count += 1
+            print(f'Verified in Drive: {name} ({size} bytes).', flush=True)
+    print(f'Done: {count} uploaded and verified, {skipped} already present.')
+
+
+def show(items, args, zone, day):
+    clips, invalid = select_burst(items, zone, day, args.gap_minutes)
+    print(f'{day} ({zone.key}) / start-to-start gap ≥ {args.gap_minutes} min')
+    if invalid:
+        print(f'Skipped {invalid} video(s) with missing or invalid metadata.')
+    if not clips:
+        print('No matching videos in the Picker selection.')
+    for i, c in enumerate(clips, 1):
+        print(f'{i:>2}. {c.local_time:%H:%M:%S}  {text(c.name)}  [{text(c.status)}]')
+    return clips
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--account', type=account_arg, help='Google account email used for Photos and Drive')
+    p.add_argument('--client', help='existing gog OAuth client name, if named')
+    p.add_argument('--gap-minutes', type=gap_arg, default=Decimal(5), help='split at this gap or longer (default 5)')
+    p.add_argument('--timezone', default='Asia/Tokyo', help='IANA timezone for today (default Asia/Tokyo)')
+    p.add_argument('--folder-id', help='optionally pin the expected Reel folder ID')
+    p.add_argument('--open', action='store_true', help='open the Picker in the local default browser')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--test-one', action='store_true', help='confirm and upload at most one chosen clip')
+    mode.add_argument('--save', action='store_true', help='confirm and upload chosen clips; default is preview only')
+    mode.add_argument('--fixture', type=Path, help='preview synthetic Picker JSON offline; no gog calls')
+    p.add_argument('--date', type=dt.date.fromisoformat, help='fixture date only (YYYY-MM-DD)')
+    args = p.parse_args(argv)
+    if not args.fixture and not args.account:
+        p.error('--account is required for live runs')
+    if args.date and not args.fixture:
+        p.error('--date is only for offline fixtures')
+    if (args.save or args.test_one) and not sys.stdin.isatty():
+        p.error('saving requires a terminal for interactive confirmation')
+    try:
+        zone = ZoneInfo(args.timezone)
+        day = args.date or dt.datetime.now(zone).date()
+        if args.fixture:
+            show(json.loads(args.fixture.read_text(encoding='utf-8')), args, zone, day)
+            return 0
+        expected_id = ident(args.folder_id, 'expected Reel folder ID') if args.folder_id else None
+        gog = Gog(args.account, args.client)
+        saving = args.save or args.test_one
+        reel = destination(gog, expected_id) if saving else None
+        result = gog.call('photos', 'picker', 'create')
+        session_data = expect_object(result, 'session')
+        session = ident(session_data.get('id'), 'Picker session ID')
+        try:
+            uri = session_data.get('pickerUri', '')
+            parsed = urlsplit(uri)
+            if parsed.scheme != 'https' or parsed.netloc != 'photos.google.com' or not parsed.path.startswith('/') or uri != text(uri):
+                raise Stop('Unexpected Google Photos Picker URL.')
+            print(f'Select the videos in Google Photos ({args.account}), then press Done:\n{uri}', flush=True)
+            if args.open:
+                # The local browser is optional, including on headless hosts.
+                import webbrowser
+                webbrowser.open(uri)
+            ready = expect_object(gog.call('photos', 'picker', 'wait', session,
+                                           '--timeout', '5m', timeout=330), 'session')
+            if ready.get('id') != session or ready.get('mediaItemsSet') is not True:
+                raise Stop('Picker did not finish. Run again and press Done after choosing videos.')
+            data = gog.call('photos', 'picker', 'list', session, '--all')
+            if data.get('sessionId') != session:
+                raise Stop('Picker list did not match the selected session.')
+            clips = show(data, args, zone, day)
+            if not saving or not clips:
+                print('Preview only. Nothing uploaded.')
+                return 0
+            chosen = choose(clips, args.test_one)
+            if not chosen:
+                print('Cancelled. Nothing uploaded.')
+                return 0
+            print(f'Target: {args.account} / My Drive / Downloads / Reel (folder ID: {reel})')
+            for c in chosen:
+                print(f'  {c.local_time:%H:%M:%S}  {text(c.name)}')
+            if input(f'Type YES to upload up to {len(chosen)} transcoded video(s): ').strip() != 'YES':
+                print('Cancelled. Nothing uploaded.')
+                return 0
+            destination(gog, reel)
+            upload(gog, session, reel, chosen)
+        finally:
+            try:
+                gog.call('photos', 'picker', 'delete', session, raw=True, timeout=20)
+            except Stop:
+                print('Could not close the Picker session. It will expire automatically.', file=sys.stderr)
+        return 0
+    except (Stop, KeyError, ValueError, OSError) as e:
+        print(f'Error: {text(e)}', file=sys.stderr)
+    except (EOFError, KeyboardInterrupt):
+        print('\nStopped. If interrupted during upload, check Downloads/Reel before retrying.', file=sys.stderr)
+        return 130
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

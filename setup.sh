@@ -42,3 +42,19 @@ curl_args+=(-o)
   https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
 "$curl_bin" "${curl_args[@]}" "$HOME/.local/share/nvim/site/autoload/plug.vim" \
   https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
+
+# gog (Google Photos Picker / Drive CLI) used by .bin/reel-import.
+# Credentials and the keyring passphrase are local-only and never stored here.
+gog_version="0.49.0"
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) gog_asset="gogcli_${gog_version}_linux_amd64.tar.gz" ;;
+  Linux-aarch64) gog_asset="gogcli_${gog_version}_linux_arm64.tar.gz" ;;
+  *) gog_asset="" ;;
+esac
+if [[ -n "$gog_asset" && -z "${DOTFILES_SKIP_GOG:-}" ]]; then
+  mkdir -p "$HOME/.local/bin"
+  "$curl_bin" "${curl_args[@]}" "/tmp/$gog_asset" \
+    "https://github.com/openclaw/gogcli/releases/download/v${gog_version}/$gog_asset"
+  tar xzf "/tmp/$gog_asset" -C "$HOME/.local/bin" ./gog
+  chmod +x "$HOME/.local/bin/gog"
+fi
