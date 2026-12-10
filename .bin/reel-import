@@ -109,7 +109,7 @@ class Clip:
         return f"{self.local_time:%Y%m%d_%H%M%S}_{base or 'video'}_{key}"
 
 
-def select_burst(payload, zone, day, gap):
+def parse_clips(payload, zone, day=None):
     items = payload.get('mediaItems')
     if not isinstance(items, list) or payload.get('nextPageToken'):
         raise Stop('Picker response is incomplete or has an unexpected shape.')
@@ -121,7 +121,7 @@ def select_burst(payload, zone, day, gap):
             stamp, fraction, offset = STAMP.fullmatch(item['createTime']).groups()
             moment = dt.datetime.fromisoformat(stamp + ('+00:00' if offset == 'Z' else offset))
             local = moment.astimezone(zone)
-            if local.date() != day:
+            if day is not None and local.date() != day:
                 continue
             elapsed = moment.astimezone(UTC) - EPOCH
             nanos = (elapsed.days * 86400 + elapsed.seconds) * 1_000_000_000
@@ -134,10 +134,24 @@ def select_burst(payload, zone, day, gap):
                               str(video.get('processingStatus') or 'UNKNOWN'))
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
             invalid += 1
+    return clips, invalid
+
+
+def select_burst(payload, zone, day, gap):
+    clips, invalid = parse_clips(payload, zone, day)
     ordered = sorted(clips.values(), key=lambda c: (-c.time_ns, c.id))
     for i in range(1, len(ordered)):
         if ordered[i-1].time_ns - ordered[i].time_ns >= gap * 60_000_000_000:
             return ordered[:i], invalid
+    return ordered, invalid
+
+
+def select_ids(payload, zone, ids):
+    clips, invalid = parse_clips(payload, zone)
+    missing = [i for i in ids if i not in clips]
+    if missing:
+        raise Stop(f'{len(missing)} of {len(ids)} requested media ID(s) were not in the Picker selection. Nothing uploaded.')
+    ordered = sorted((clips[i] for i in ids), key=lambda c: (c.time_ns, c.id))
     return ordered, invalid
 
 
@@ -247,8 +261,12 @@ def upload(gog, session, reel, clips):
 
 
 def show(items, args, zone, day):
-    clips, invalid = select_burst(items, zone, day, args.gap_minutes)
-    print(f'{day} ({zone.key}) / start-to-start gap ≥ {args.gap_minutes} min')
+    if args.ids:
+        clips, invalid = select_ids(items, zone, args.ids)
+        print(f'{len(clips)} clip(s) selected by media ID ({zone.key})')
+    else:
+        clips, invalid = select_burst(items, zone, day, args.gap_minutes)
+        print(f'{day} ({zone.key}) / start-to-start gap ≥ {args.gap_minutes} min')
     if invalid:
         print(f'Skipped {invalid} video(s) with missing or invalid metadata.')
     if not clips:
@@ -262,6 +280,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--account', type=account_arg, help='Google account email used for Photos and Drive')
     p.add_argument('--client', help='existing gog OAuth client name, if named')
+    p.add_argument('--ids', action='append', default=[], metavar='ID[,ID...]', help='save exactly these Picker media IDs (repeatable, comma separated); skips burst selection')
     p.add_argument('--gap-minutes', type=gap_arg, default=Decimal(15), help='split at this gap or longer (default 15)')
     p.add_argument('--timezone', default='Asia/Tokyo', help='IANA timezone for today (default Asia/Tokyo)')
     p.add_argument('--folder-id', help='optionally pin the expected Reel folder ID')
@@ -272,6 +291,7 @@ def main(argv=None):
     mode.add_argument('--fixture', type=Path, help='preview synthetic Picker JSON offline; no gog calls')
     p.add_argument('--date', type=dt.date.fromisoformat, help='fixture date only (YYYY-MM-DD)')
     args = p.parse_args(argv)
+    args.ids = list(dict.fromkeys(i.strip() for group in args.ids for i in group.split(',') if i.strip()))
     if not args.fixture and not args.account:
         p.error('--account is required for live runs')
     if args.date and not args.fixture:
@@ -312,7 +332,9 @@ def main(argv=None):
             if not saving or not clips:
                 print('Preview only. Nothing uploaded.')
                 return 0
-            chosen = choose(clips, args.test_one)
+            chosen = clips if args.ids else choose(clips, args.test_one)
+            if args.ids and any(c.status != 'READY' for c in chosen):
+                raise Stop('At least one requested clip is not READY. Nothing uploaded.')
             if not chosen:
                 print('Cancelled. Nothing uploaded.')
                 return 0

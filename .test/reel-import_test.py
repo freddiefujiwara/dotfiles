@@ -106,6 +106,12 @@ class ReelTests(unittest.TestCase):
         self.assertEqual(['newest'], [c.id for c in self.burst(4)[0]])
         self.assertEqual(['newest', 'small-gap', 'exact-boundary'], [c.id for c in self.burst(6)[0]])
 
+    def test_select_ids_exact_and_missing(self):
+        got, _ = run.select_ids(DATA, JST, ['newest', 'previous-local-day'])
+        self.assertEqual(['previous-local-day', 'newest'], [c.id for c in got])
+        with self.assertRaises(run.Stop):
+            run.select_ids(DATA, JST, ['newest', 'absent'])
+
     def test_no_incomplete_lists(self):
         with self.assertRaises(run.Stop):
             run.select_burst({**DATA, 'nextPageToken': 'more'}, JST, DAY, Decimal(5))
