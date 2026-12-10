@@ -51,7 +51,7 @@ case "$(uname -s)-$(uname -m)" in
   Linux-aarch64) gog_asset="gogcli_${gog_version}_linux_arm64.tar.gz" ;;
   *) gog_asset="" ;;
 esac
-if [[ -n "$gog_asset" ]]; then
+if [[ -n "$gog_asset" && -z "${DOTFILES_SKIP_GOG:-}" ]]; then
   mkdir -p "$HOME/.local/bin"
   "$curl_bin" "${curl_args[@]}" "/tmp/$gog_asset" \
     "https://github.com/openclaw/gogcli/releases/download/v${gog_version}/$gog_asset"

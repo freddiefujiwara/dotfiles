@@ -59,6 +59,7 @@ echo "stub" > "$out"
 EOF
   chmod +x "$TEST_DIR/bin/curl"
   export PATH="$TEST_DIR/bin:$PATH"
+  export DOTFILES_SKIP_GOG=1
 }
 
 teardown() {
