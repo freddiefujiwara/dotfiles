@@ -22,7 +22,7 @@ notify_failure() {
       date
       echo "--- last 40 lines of log ---"
       tail -n 40 ~/.playwright-mf.log
-    } | /usr/sbin/sendmail -t
+    } | "${PLAYWRIGHT_MF_SENDMAIL:-/usr/sbin/sendmail}" -t
   fi
 }
 trap notify_failure EXIT
