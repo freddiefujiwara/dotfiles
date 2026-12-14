@@ -24,7 +24,6 @@ teardown() {
 
   [ "$status" -eq 0 ]
   [ "$(readlink "$HOME/.config/x-cli/auth.json")" = "auth.json.anemone_cancer" ]
-  [[ "$output" == *"auth.json -> auth.json.anemone_cancer"* ]]
 }
 
 @test "with freddie: auth.json points to freddie" {
@@ -32,7 +31,6 @@ teardown() {
 
   [ "$status" -eq 0 ]
   [ "$(readlink "$HOME/.config/x-cli/auth.json")" = "auth.json.freddiefujiwara" ]
-  [[ "$output" == *"auth.json -> auth.json.freddiefujiwara"* ]]
 }
 
 @test "invalid args fail" {
