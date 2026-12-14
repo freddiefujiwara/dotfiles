@@ -30,7 +30,15 @@ cleanup() {
   rm -f "$TEMP_MP3"
 }
 trap cleanup EXIT
-#openai.fm.sh "$SPEAK" "$TEMP_MP3"
-gtts-cli "$SPEAK" -l ja -o "$TEMP_MP3"
+VOICE_MODE="$(cat "$HOME/.config/speaker-voice" 2>/dev/null || echo edge)"
+case "$VOICE_MODE" in
+  openai) openai.fm.sh "$SPEAK" "$TEMP_MP3" ;;
+  gtts) gtts-cli "$SPEAK" -l ja -o "$TEMP_MP3" ;;
+  *)
+    if ! "$HOME/.local/bin/edge-tts" --voice ja-JP-NanamiNeural --text "$SPEAK" --write-media "$TEMP_MP3" 2>/dev/null || [[ ! -s $TEMP_MP3 ]]; then
+      gtts-cli "$SPEAK" -l ja -o "$TEMP_MP3"
+    fi
+    ;;
+esac
 catt -d "$HOST" cast "$TEMP_MP3"
 catt -d "$HOST" status
