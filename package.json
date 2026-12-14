@@ -1,0 +1,11 @@
+{
+  "name": "ze-global-tools",
+  "private": true,
+  "dependencies": {
+    "@google/clasp": "^3.4.1",
+    "@hafez/x-cli": "^1.2.0",
+    "@openai/codex": "^0.177.4",
+    "altd": "^0.2.2",
+    "kikoeru": "^0.1.7"
+  }
+}

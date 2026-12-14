@@ -69,3 +69,8 @@ if command -v google-drive-ocamlfuse >/dev/null 2>&1 && command -v systemctl >/d
   systemctl --user daemon-reload || true
   systemctl --user enable gd.service || true
 fi
+
+# global npm tools (ze)
+if command -v npm >/dev/null 2>&1 && [ -f "$HOME/.dotfiles/package.json" ]; then
+  (cd "$HOME/.dotfiles" && npm install -g $(python3 -c 'import json;print(" ".join(json.load(open("package.json"))["dependencies"]))') 2>/dev/null || true)
+fi
