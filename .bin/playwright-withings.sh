@@ -13,6 +13,7 @@ cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/playwright-withings"
 app_dir="$cache_dir/app"
 config_dir="$HOME/.config/playwright-withings"
 log_file="$HOME/.logs/playwright-withings.log"
+mkdir -p "$HOME/.logs"
 
 mkdir -p "$cache_dir" "$config_dir"
 chmod 700 "$config_dir" 2>/dev/null || true

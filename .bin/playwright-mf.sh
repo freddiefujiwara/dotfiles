@@ -4,6 +4,7 @@ set -euo pipefail
 export PATH="/home/fumikazu/.local/share/mise/shims:/home/fumikazu/.local/bin:$PATH"
 
 # 2. スクリプト全体の出力をログに回す（各行の >> ~/.logs/playwright-mf.log 2>&1 が不要になります）
+mkdir -p ~/.logs
 exec >> ~/.logs/playwright-mf.log 2>&1
 # --- failure notification (added 2026-11-06) ---
 # Notification address lives outside the repo: ~/.config/playwright-mf/notify-to

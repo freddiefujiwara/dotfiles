@@ -49,5 +49,5 @@ if [ -n "$PROBLEMS" ]; then
     echo "Problems:$PROBLEMS"
     date
   } | /usr/sbin/sendmail -t
-  echo "$(date) alert:$PROBLEMS" >> ~/.logs/playwright-mf-watchdog.log
+  mkdir -p ~/.logs && echo "$(date) alert:$PROBLEMS" >> ~/.logs/playwright-mf-watchdog.log
 fi
