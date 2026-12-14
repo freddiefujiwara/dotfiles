@@ -58,3 +58,14 @@ if [[ -n "$gog_asset" && -z "${DOTFILES_SKIP_GOG:-}" ]]; then
   tar xzf "/tmp/$gog_asset" -C "$HOME/.local/bin" ./gog
   chmod +x "$HOME/.local/bin/gog"
 fi
+
+# ThinkPad / desktop settings (no-op where tools are absent)
+if command -v gsettings >/dev/null 2>&1; then
+  gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' || true
+  gsettings set org.gnome.desktop.interface gtk-theme 'Yaru-dark' || true
+fi
+if command -v google-drive-ocamlfuse >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+  mkdir -p "$HOME/gd"
+  systemctl --user daemon-reload || true
+  systemctl --user enable gd.service || true
+fi
