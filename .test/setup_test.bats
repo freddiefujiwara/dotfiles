@@ -121,7 +121,7 @@ EOS
   [ "$status" -eq 0 ]
   grep -q "use -g node@24 python@3.14" "$HOME/mise.log"
   grep -q "exec -- pip install" "$HOME/mise.log"
-  grep -q "exec -- npm install -g altd" "$HOME/mise.log"
+  grep -q "exec -- npm install -g altd@\^0.2.2" "$HOME/mise.log"
   grep -q "mise activate" "$HOME/.bashrc"
 }
 

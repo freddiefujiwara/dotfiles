@@ -72,7 +72,7 @@ fi
 
 # global npm tools (ze)
 if command -v npm >/dev/null 2>&1 && [ -f "$HOME/.dotfiles/package.json" ]; then
-  (cd "$HOME/.dotfiles" && npm install -g $(python3 -c 'import json;print(" ".join(json.load(open("package.json"))["dependencies"]))') 2>/dev/null || true)
+  (cd "$HOME/.dotfiles" && npm install -g $(python3 -c 'import json;print(" ".join(f"{k}@{v}" for k,v in json.load(open("package.json"))["dependencies"].items()))') 2>/dev/null || true)
 fi
 
 # mise + node/python + pip/npm tools (new device bootstrap)
@@ -85,7 +85,7 @@ if [ -z "${DOTFILES_SKIP_MISE:-}" ]; then
     grep -q "mise activate" "$HOME/.bashrc" 2>/dev/null || echo 'eval "$(~/.local/bin/mise activate bash)"' >> "$HOME/.bashrc"
     mise use -g node@24 python@3.14 || true
     [ -f "$dotfiles_dir/requirements.txt" ] && mise exec -- pip install -q -r "$dotfiles_dir/requirements.txt" || true
-    [ -f "$dotfiles_dir/package.json" ] && mise exec -- npm install -g $(python3 -c 'import json,sys;print(" ".join(json.load(open(sys.argv[1]))["dependencies"]))' "$dotfiles_dir/package.json") || true
+    [ -f "$dotfiles_dir/package.json" ] && mise exec -- npm install -g $(python3 -c 'import json,sys;print(" ".join(f"{k}@{v}" for k,v in json.load(open(sys.argv[1]))["dependencies"].items()))' "$dotfiles_dir/package.json") || true
   fi
 fi
 
