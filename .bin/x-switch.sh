@@ -22,4 +22,3 @@ case "$mode" in
     ;;
 esac
 
-echo "auth.json -> $(readlink auth.json)"
