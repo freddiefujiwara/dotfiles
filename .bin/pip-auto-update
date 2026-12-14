@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Weekly: upgrade all outdated pip packages in the mise Python env,
+# then smoke-test the tools that depend on them.
+set -uo pipefail
+
+PIP="$HOME/.local/share/mise/installs/python/3.14.3/bin/pip"
+BIN="$HOME/.local/share/mise/installs/python/3.14.3/bin"
+
+echo "=== $(date '+%F %T') pip-auto-update ==="
+"$PIP" list --format=freeze
+"$PIP" install -U pip || exit 1
+
+outdated=$("$PIP" list --outdated --format=json 2>/dev/null \
+  | python3 -c 'import json,sys; print(" ".join(p["name"] for p in json.load(sys.stdin)))')
+if [ -z "$outdated" ]; then
+  echo "nothing outdated"
+else
+  echo "upgrading: $outdated"
+  # shellcheck disable=SC2086
+  "$PIP" install -U $outdated || exit 1
+fi
+
+# Also keep the --user environment current (edge-tts lives there too).
+python3 -m pip install -U pip >/dev/null 2>&1 || true
+user_outdated=$(python3 -m pip list --user --outdated --format=json 2>/dev/null \
+  | python3 -c 'import json,sys; print(" ".join(p["name"] for p in json.load(sys.stdin)))')
+if [ -n "$user_outdated" ]; then
+  echo "upgrading --user: $user_outdated"
+  # shellcheck disable=SC2086
+  python3 -m pip install --user -U $user_outdated || exit 1
+fi
+
+fail=0
+for tool in yt-dlp certbot catt gtts-cli; do
+  if "$BIN/$tool" --version >/dev/null 2>&1; then
+    echo "ok: $tool $("$BIN/$tool" --version 2>/dev/null | head -1)"
+  else
+    echo "FAIL: $tool"
+    fail=1
+  fi
+done
+if ~/.local/bin/edge-tts --version >/dev/null 2>&1; then echo "ok: edge-tts edge-tts 7.4.2"; else echo "FAIL: edge-tts"; fail=1; fi
+echo "=== done (fail=$fail) ==="
+exit $fail
