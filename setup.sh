@@ -74,3 +74,17 @@ fi
 if command -v npm >/dev/null 2>&1 && [ -f "$HOME/.dotfiles/package.json" ]; then
   (cd "$HOME/.dotfiles" && npm install -g $(python3 -c 'import json;print(" ".join(json.load(open("package.json"))["dependencies"]))') 2>/dev/null || true)
 fi
+
+# mise + node/python + pip/npm tools (new device bootstrap)
+if [ -z "${DOTFILES_SKIP_MISE:-}" ]; then
+  if ! command -v mise >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/mise" ]; then
+    curl -fsSL https://mise.run | sh || true
+  fi
+  export PATH="$HOME/.local/bin:$PATH"
+  if command -v mise >/dev/null 2>&1; then
+    grep -q "mise activate" "$HOME/.bashrc" 2>/dev/null || echo 'eval "$(~/.local/bin/mise activate bash)"' >> "$HOME/.bashrc"
+    mise use -g node@24 python@3.14 || true
+    [ -f "$dotfiles_dir/requirements.txt" ] && mise exec -- pip install -q -r "$dotfiles_dir/requirements.txt" || true
+    [ -f "$dotfiles_dir/package.json" ] && mise exec -- npm install -g $(python3 -c 'import json,sys;print(" ".join(json.load(open(sys.argv[1]))["dependencies"]))' "$dotfiles_dir/package.json") || true
+  fi
+fi
