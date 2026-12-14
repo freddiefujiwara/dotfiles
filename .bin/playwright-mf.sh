@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # 1. PATHにmiseを追加（これで絶対パスが不要になります）
-export PATH="/home/fumikazu/.local/share/mise/shims:/home/fumikazu/.local/bin:$PATH"
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
 
 # 2. スクリプト全体の出力をログに回す（各行の >> ~/.logs/playwright-mf.log 2>&1 が不要になります）
 mkdir -p ~/.logs
