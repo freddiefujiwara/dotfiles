@@ -28,7 +28,7 @@ set net_inc = 100
 # Local mail
 ########################################
 
-set spoolfile = "/var/mail/fumikazu"
+set spoolfile = "/var/mail/$USER"
 
 ########################################
 # Gmail (IMAP)
@@ -62,7 +62,7 @@ set imap_keepalive = 300
 ########################################
 
 mailboxes \
-  /var/mail/fumikazu \
+  /var/mail/$USER \
   imaps://imap.gmail.com/INBOX
 
 ########################################
