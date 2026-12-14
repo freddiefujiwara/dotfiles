@@ -6,6 +6,7 @@ setup() {
   export ROOT
   ROOT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
   export HOME="$TEST_DIR"
+  export SPEAKER_VOICE_JSON="$TEST_DIR/speaker-voice.json"
 }
 
 teardown() {
@@ -40,4 +41,10 @@ teardown() {
   run "$ROOT/.bin/google-home-speaker-wrapper-change-voice" bogus
   [ "$status" -eq 1 ]
   [[ "$output" == *"Usage"* ]]
+}
+
+@test "mode is published as JSON for the control page" {
+  run "$ROOT/.bin/google-home-speaker-wrapper-change-voice" edge
+  [ "$status" -eq 0 ]
+  [ "$(cat "$SPEAKER_VOICE_JSON")" = '{"voice":"edge"}' ]
 }

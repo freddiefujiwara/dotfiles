@@ -9,4 +9,8 @@ esac
 
 mkdir -p "$HOME/.config"
 printf '%s\n' "$MODE" > "$HOME/.config/speaker-voice"
+# Publish the current mode for the ha control page, which disables the
+# link for the active voice. Best effort: the mode file above is the
+# source of truth if this write fails.
+printf '{"voice":"%s"}\n' "$MODE" > "${SPEAKER_VOICE_JSON:-/usr/share/nginx/a.ze.gs/speaker-voice.json}" 2>/dev/null && chmod 644 "/usr/share/nginx/a.ze.gs/speaker-voice.json" 2>/dev/null || true
 echo "speaker voice: $MODE"
