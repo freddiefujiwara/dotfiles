@@ -3,8 +3,9 @@ set -euo pipefail
 # 1. PATHにmiseを追加（これで絶対パスが不要になります）
 export PATH="/home/fumikazu/.local/share/mise/shims:/home/fumikazu/.local/bin:$PATH"
 
-# 2. スクリプト全体の出力をログに回す（各行の >> ~/.playwright-mf.log 2>&1 が不要になります）
-exec >> ~/.playwright-mf.log 2>&1
+# 2. スクリプト全体の出力をログに回す（各行の >> ~/.logs/playwright-mf.log 2>&1 が不要になります）
+mkdir -p ~/.logs
+exec >> ~/.logs/playwright-mf.log 2>&1
 # --- failure notification (added 2026-11-06) ---
 # Notification address lives outside the repo: ~/.config/playwright-mf/notify-to
 # (same pattern as the GAS URL in ~/.config/playwright-mf/gas-url). Falls back
@@ -21,7 +22,7 @@ notify_failure() {
       echo "playwright-mf.sh failed (rc=$rc)"
       date
       echo "--- last 40 lines of log ---"
-      tail -n 40 ~/.playwright-mf.log
+      tail -n 40 ~/.logs/playwright-mf.log
     } | "${PLAYWRIGHT_MF_SENDMAIL:-/usr/sbin/sendmail}" -t
   fi
 }
