@@ -1,10 +1,21 @@
 general {
-  interval = 10
+  interval = 5
 }
+order += "volume master"
+order += "wireless wlp0s20f3"
 order += "battery all"
 order += "tztime local"
+volume master {
+  format = "Vol %volume"
+  format_muted = "Vol mute"
+  device = "default"
+}
+wireless wlp0s20f3 {
+  format_up = "Wi-Fi %essid %quality"
+  format_down = "Wi-Fi down"
+}
 battery all {
-  format = "%status %percentage %remaining"
+  format = "BAT %percentage %remaining"
 }
 tztime local {
   format = "%Y/%m/%d %H:%M"
