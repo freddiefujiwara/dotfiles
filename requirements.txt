@@ -1,0 +1,8 @@
+# ze pip packages (top-level only; versions follow latest via weekly cron)
+catt
+certbot-nginx
+dirigera
+edge-tts
+gTTS
+imageio-ffmpeg
+yt-dlp
