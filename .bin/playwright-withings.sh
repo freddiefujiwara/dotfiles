@@ -12,7 +12,7 @@ repo_url="https://github.com/freddiefujiwara/playwright-withings.git"
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/playwright-withings"
 app_dir="$cache_dir/app"
 config_dir="$HOME/.config/playwright-withings"
-log_file="$HOME/.playwright-withings.log"
+log_file="$HOME/.logs/playwright-withings.log"
 
 mkdir -p "$cache_dir" "$config_dir"
 chmod 700 "$config_dir" 2>/dev/null || true
