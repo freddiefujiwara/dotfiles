@@ -221,4 +221,3 @@ bindsym Print exec --no-startup-id scrot ~/Pictures/screenshot-%Y%m%d-%H%M%S.png
 bindsym --release Shift+Print exec --no-startup-id scrot -s ~/Pictures/screenshot-%Y%m%d-%H%M%S.png
 bindsym --release Shift+Execute exec --no-startup-id scrot -s ~/Pictures/screenshot-%Y%m%d-%H%M%S.png
 bindsym --release Mod4+Shift+s exec --no-startup-id scrot -s ~/Pictures/screenshot-%Y%m%d-%H%M%S.png
-exec_always --no-startup-id xinput set-prop "SYNA8006:00 06CB:CD8B Touchpad" "libinput Accel Speed" -0.3
