@@ -60,6 +60,7 @@ EOF
   chmod +x "$TEST_DIR/bin/curl"
   export PATH="$TEST_DIR/bin:$PATH"
   export DOTFILES_SKIP_GOG=1
+  export DOTFILES_SKIP_MISE=1
 }
 
 teardown() {
@@ -104,4 +105,22 @@ teardown() {
   [ "$(readlink "$HOME/.vim")" = "$DOTFILES_DIR/.vim" ]
   [ -f "$HOME/.vim/autoload/plug.vim" ]
   [ -f "$HOME/.local/share/nvim/site/autoload/plug.vim" ]
+}
+
+@test "setup.sh bootstraps mise when not skipped" {
+  unset DOTFILES_SKIP_MISE
+  mkdir -p "$HOME/.local/bin"
+  cat <<'EOS' > "$HOME/.local/bin/mise"
+#!/usr/bin/env bash
+echo "$@" >> "$HOME/mise.log"
+EOS
+  chmod +x "$HOME/.local/bin/mise"
+  echo 'catt' > "$DOTFILES_DIR/requirements.txt"
+  echo '{"dependencies":{"altd":"^0.2.2"}}' > "$DOTFILES_DIR/package.json"
+  run bash "$SCRIPT"
+  [ "$status" -eq 0 ]
+  grep -q "use -g node@24 python@3.14" "$HOME/mise.log"
+  grep -q "exec -- pip install" "$HOME/mise.log"
+  grep -q "exec -- npm install -g altd" "$HOME/mise.log"
+  grep -q "mise activate" "$HOME/.bashrc"
 }
