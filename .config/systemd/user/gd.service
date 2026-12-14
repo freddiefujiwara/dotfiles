@@ -9,6 +9,8 @@ RemainAfterExit=yes
 ExecStart=/bin/sh -c "setsid /usr/bin/google-drive-ocamlfuse -label me /home/fumikazu/gd >/dev/null 2>&1 < /dev/null & for i in $(seq 1 30); do /usr/bin/mountpoint -q /home/fumikazu/gd && exit 0; sleep 1; done; exit 1"
 ExecStop=/bin/fusermount -u /home/fumikazu/gd
 TimeoutStartSec=60
+Restart=on-failure
+RestartSec=20
 
 [Install]
 WantedBy=default.target
