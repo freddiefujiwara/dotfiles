@@ -124,3 +124,10 @@ EOS
   grep -q "exec -- npm install -g altd" "$HOME/mise.log"
   grep -q "mise activate" "$HOME/.bashrc"
 }
+
+@test "setup.sh warns about missing tools" {
+  run bash "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WARNING: missing tools:"* ]]
+  [[ "$output" == *"SETUP.md"* ]]
+}

@@ -88,3 +88,13 @@ if [ -z "${DOTFILES_SKIP_MISE:-}" ]; then
     [ -f "$dotfiles_dir/package.json" ] && mise exec -- npm install -g $(python3 -c 'import json,sys;print(" ".join(json.load(open(sys.argv[1]))["dependencies"]))' "$dotfiles_dir/package.json") || true
   fi
 fi
+
+# Warn about manually-installed tools that are missing
+missing=""
+for tool in i3 i3status alacritty scrot google-chrome viber ibus google-drive-ocamlfuse tailscale tmux git curl; do
+  command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+done
+if [ -n "$missing" ]; then
+  echo "WARNING: missing tools:$missing" >&2
+  echo "See SETUP.md for manual install steps." >&2
+fi

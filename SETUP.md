@@ -1,4 +1,4 @@
-# ThinkPad setup notes
+# Setup notes (new device)
 
 Packages to install manually (apt / official installers):
 - i3, i3status, alacritty, scrot
