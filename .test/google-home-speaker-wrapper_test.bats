@@ -35,6 +35,7 @@ MOCK
 
   chmod +x "$TEST_DIR/bin/catt" "$TEST_DIR/bin/gtts-cli"
   export PATH="$TEST_DIR/bin:$PATH"
+  export HOME="$TEST_DIR"
 }
 
 teardown() {
