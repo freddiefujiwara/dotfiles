@@ -98,3 +98,9 @@ if [ -n "$missing" ]; then
   echo "WARNING: missing tools:$missing" >&2
   echo "See SETUP.md for manual install steps." >&2
 fi
+
+# x-cli fork needs a build step (dist/cli.js); skip if already built
+xcli_dir="$(npm root -g 2>/dev/null)/@hafez/x-cli"
+if [ -d "$xcli_dir" ] && [ ! -f "$xcli_dir/dist/cli.js" ]; then
+  (cd "$xcli_dir" && npm install --ignore-scripts=false && npm run build) || true
+fi
