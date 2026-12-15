@@ -99,6 +99,9 @@ if [ -n "$missing" ]; then
   echo "See SETUP.md for manual install steps." >&2
 fi
 
+# remove stale x-cli symlink left by failed git installs
+xcli_link="$(npm root -g 2>/dev/null)/@hafez/x-cli"
+[ -L "$xcli_link" ] && rm -f "$xcli_link"
 # x-cli fork needs a build step (dist/cli.js); skip if already built
 xcli_dir="$(npm root -g 2>/dev/null)/@hafez/x-cli"
 if [ -d "$xcli_dir" ] && [ ! -f "$xcli_dir/dist/cli.js" ]; then
