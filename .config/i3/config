@@ -216,8 +216,10 @@ assign [class="Google-chrome"] 1
 assign [class="ViberPC"] 2
 assign [class="Alacritty"] 3
 exec --no-startup-id env GTK_IM_MODULE=ibus QT_IM_MODULE=ibus XMODIFIERS=@im=ibus google-chrome --force-dark-mode
-exec_always --no-startup-id python3 ~/.config/i3/wallpaper.py
+exec_always --no-startup-id sh -c "sleep 3; python3 ~/.config/i3/wallpaper.py"
 bindsym Print exec --no-startup-id scrot ~/Pictures/screenshot-%Y%m%d-%H%M%S.png
 bindsym --release Shift+Print exec --no-startup-id scrot -s ~/Pictures/screenshot-%Y%m%d-%H%M%S.png
 bindsym --release Shift+Execute exec --no-startup-id scrot -s ~/Pictures/screenshot-%Y%m%d-%H%M%S.png
 bindsym --release Mod4+Shift+s exec --no-startup-id scrot -s ~/Pictures/screenshot-%Y%m%d-%H%M%S.png
+
+exec_always --no-startup-id xinput set-prop "SYNA8006:00 06CB:CD8B Touchpad" "libinput Natural Scrolling Enabled" 1
