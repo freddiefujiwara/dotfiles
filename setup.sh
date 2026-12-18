@@ -4,7 +4,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dotfiles_dir="${DOTFILES_DIR:-$script_dir}"
 
-mkdir -p "$HOME/.bin" "$HOME/.test" "$HOME/.newsboat" "$HOME/.config" "$HOME/.gemini"
+mkdir -p "$HOME/.bin" "$HOME/.test" "$HOME/.newsboat" "$HOME/.config" "$HOME/.gemini" "$HOME/.claude"
 cp -a "$dotfiles_dir/.bin/." "$HOME/.bin/"
 # .bin holds executable scripts only. Force the executable bit on the
 # installed copies so a file whose mode was lost (e.g. committed as 100644)
@@ -23,6 +23,10 @@ cp -a "$dotfiles_dir/.config/." "$HOME/.config/"
 cp -a "$dotfiles_dir/.muttrc" "$HOME/"
 cp -a "$dotfiles_dir/.codex/." "$HOME/.codex/"
 cp -a "$dotfiles_dir/.gemini/settings.json" "$HOME/.gemini/"
+# Claude Code user settings are shared across PCs via a symlink, so edits
+# made by Claude land back in this repository. Credentials and
+# settings.local.json stay local-only and are never stored here.
+ln -sf "$dotfiles_dir/.claude/settings.json" "$HOME/.claude/settings.json"
 
 
 rm -rf "$HOME/.vim"
