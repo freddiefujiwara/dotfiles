@@ -22,6 +22,7 @@ setup() {
     "$DOTFILES_DIR/.config" \
     "$DOTFILES_DIR/.codex" \
     "$DOTFILES_DIR/.gemini" \
+    "$DOTFILES_DIR/.claude" \
     "$DOTFILES_DIR/vimrc"
 
   echo "stub" > "$DOTFILES_DIR/.bin/example"
@@ -30,6 +31,7 @@ setup() {
   echo "stub" > "$DOTFILES_DIR/.config/example"
   echo "stub" > "$DOTFILES_DIR/.codex/example"
   echo "stub" > "$DOTFILES_DIR/.gemini/settings.json"
+  echo "{}" > "$DOTFILES_DIR/.claude/settings.json"
   echo "stub" > "$DOTFILES_DIR/.muttrc"
   echo "stub" > "$DOTFILES_DIR/vimrc/_vimrc"
 
@@ -97,6 +99,7 @@ teardown() {
   [ -d "$HOME/.newsboat" ]
   [ -d "$HOME/.config" ]
   [ -f "$HOME/.gemini/settings.json" ]
+  [ -L "$HOME/.claude/settings.json" ]
   [ -f "$HOME/.muttrc" ]
   [ -d "$DOTFILES_DIR/.vim" ]
   [ -L "$HOME/.vimrc" ]

@@ -9,3 +9,5 @@
 .gemini/*
 !/.gemini/settings.json
 .agent/
+.claude/*
+!/.claude/settings.json
