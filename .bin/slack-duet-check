@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# slack-duet-check — ze の Claude Code を claude -p（非対話）で動かし、
+# Slack #duet チャンネルの新しい投稿を確認させる予備チェッカー。
+#
+# 前提:
+#   - Claude Code が mise shims 経由で使えること
+#   - claude.ai Slack MCP が接続済みであること（claude mcp list で確認）
+# 設定:
+#   - ~/.config/slack-duet-check/channel-id に #duet のチャンネルID（mode 600）
+#     ※ チャンネルIDをこのスクリプト（dotfiles収録候補）に直接書かないため
+# 状態:
+#   - ~/.local/state/slack-duet-check/last_ts に確認済みの最新 Message TS
+# cron 例（有効化は別途判断。間隔は未定）:
+#   */15 * * * * $HOME/.bin/slack-duet-check >> $HOME/.logs/slack-duet-check.log 2>&1
+# a.ze.gs 経由（altd）:
+#   /slack-duet-check/async で叩く。altd の rules は ["^async$"]。
+#   async は即座に復帰し、結果は ~/.logs/slack-duet-check.log に残る
+#   （HTTP レスポンスには結果を含めない）。連打で利用枠を消費しないよう
+#   async には既定600秒のクールダウンがある
+#   （SLACK_DUET_CHECK_COOLDOWN で変更可。手動の前景実行には掛からない）。
+# 注意:
+#   - 実行のたびに Claude の利用枠を消費する。間隔は利用枠と相談して決めること
+#   - 対象はトップレベル投稿のみ。スレッド返信の新着は検知しない
+#   - --dry-run で、Claude を呼ばずにプロンプトだけ表示できる
+set -euo pipefail
+
+export PATH="$HOME/.local/share/mise/shims:$PATH"
+
+CONFIG_FILE="$HOME/.config/slack-duet-check/channel-id"
+STATE_DIR="$HOME/.local/state/slack-duet-check"
+LAST_TS_FILE="$STATE_DIR/last_ts"
+
+CHANNEL_ID="${SLACK_DUET_CHANNEL_ID:-}"
+if [[ -z "$CHANNEL_ID" && -r "$CONFIG_FILE" ]]; then
+  CHANNEL_ID="$(tr -d '[:space:]' < "$CONFIG_FILE")"
+fi
+if [[ -z "$CHANNEL_ID" ]]; then
+  echo "error: チャンネルIDが未設定です。$CONFIG_FILE に #duet のチャンネルIDを書いてください。" >&2
+  exit 1
+fi
+
+mkdir -p "$STATE_DIR"
+
+case "${1:-}" in
+  ""|--dry-run) ;;
+  async|--async)
+    # a.ze.gs（altd）から叩かれたとき用。altd を長時間塞がないよう
+    # バックグラウンドで前景実行を起動して即座に復帰する。
+    COOLDOWN="${SLACK_DUET_CHECK_COOLDOWN:-600}"
+    [[ "$COOLDOWN" =~ ^[0-9]+$ ]] || COOLDOWN=600
+    NOW="$(date +%s)"
+    LAST_RUN=0
+    if [[ -r "$STATE_DIR/last_run" ]]; then
+      LAST_RUN="$(tr -d '[:space:]' < "$STATE_DIR/last_run")"
+      [[ "$LAST_RUN" =~ ^[0-9]+$ ]] || LAST_RUN=0
+    fi
+    if (( NOW - LAST_RUN < COOLDOWN )); then
+      echo "クールダウン中（${COOLDOWN}秒）のためスキップしました。"
+      exit 0
+    fi
+    printf '%s\n' "$NOW" > "$STATE_DIR/last_run"
+    mkdir -p "$HOME/.logs"
+    SELF="${BASH_SOURCE[0]}"
+    [[ -x "$SELF" ]] || SELF="$HOME/.bin/slack-duet-check"
+    nohup bash -c 'echo "[$(date "+%F %T %Z")] slack-duet-check start"; exec "$1"' _ "$SELF" \
+      >> "$HOME/.logs/slack-duet-check.log" 2>&1 < /dev/null &
+    echo "slack-duet-check をバックグラウンドで開始しました（pid $!）。結果は ~/.logs/slack-duet-check.log"
+    exit 0
+    ;;
+  *)
+    echo "usage: slack-duet-check [--dry-run|async]" >&2
+    exit 2
+    ;;
+esac
+
+LAST_TS="0"
+if [[ -r "$LAST_TS_FILE" ]]; then
+  LAST_TS="$(tr -d '[:space:]' < "$LAST_TS_FILE")"
+  [[ "$LAST_TS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || LAST_TS="0"
+fi
+
+# cron で重なって同時実行しないようにする
+exec 9>"$STATE_DIR/lock"
+if ! flock -n 9; then
+  echo "既に実行中のためスキップしました。"
+  exit 0
+fi
+
+if [[ "$LAST_TS" == "0" ]]; then
+  READ_HOW="読むときは limit=20 としてください（初回のため最新20件が対象です）。"
+else
+  READ_HOW="読むときは limit=20、oldest=${LAST_TS} としてください。"
+fi
+
+PROMPT="Slack MCP の slack_read_channel で、チャンネルID ${CHANNEL_ID}（#duet）を読み、Message TS が ${LAST_TS} より大きい新しい投稿だけを報告してください。
+- ${READ_HOW}
+- チャンネル参加などのシステムメッセージは除外してください。
+- 新しい投稿があれば、各投稿を「- [YYYY-MM-DD HH:MM JST] 投稿者: 本文」の形式で古い順に出力してください。
+- 新しい投稿がなければ「新しい投稿はありません。」とだけ出力してください。
+- 最終行に、確認した中で最大の Message TS を「LAST_TS=<値>」の形式で必ず出力してください。新しい投稿がなければ LAST_TS=${LAST_TS} としてください。
+- Slack への投稿・返信・リアクションは一切しないでください。読み取りのみです。"
+
+if [[ "${1:-}" == "--dry-run" ]]; then
+  echo "claude -p <以下のプロンプト> --allowedTools mcp__claude_ai_Slack__slack_read_channel"
+  echo "---"
+  printf '%s\n' "$PROMPT"
+  exit 0
+fi
+
+if ! OUT="$(claude -p "$PROMPT" --allowedTools "mcp__claude_ai_Slack__slack_read_channel" < /dev/null 2>&1)"; then
+  printf '%s\n' "$OUT" >&2
+  echo "error: claude -p が失敗したため、確認済み位置は更新していません。" >&2
+  exit 1
+fi
+printf '%s\n' "$OUT"
+
+NEW_TS="$(printf '%s\n' "$OUT" | sed -n 's/^LAST_TS=\([0-9][0-9.]*\)[[:space:]]*$/\1/p' | tail -n 1)"
+if [[ -n "$NEW_TS" ]] && awk -v a="$NEW_TS" -v b="$LAST_TS" 'BEGIN { exit !(a > b) }'; then
+  printf '%s\n' "$NEW_TS" > "$LAST_TS_FILE"
+fi
