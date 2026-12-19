@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # slack-duet-check — ze の Claude Code を claude -p（非対話）で動かし、
-# Slack #duet チャンネルの新しい投稿を確認させる予備チェッカー。
+# Slack #duet チャンネルの未返信の依頼を実行させ、スレッドに
+# 「【Duet】」で始まる返信を投稿させるチェッカー（/ai の Duet エンジン用）。
 #
 # 前提:
 #   - Claude Code が mise shims 経由で使えること
@@ -20,7 +21,8 @@
 #   （SLACK_DUET_CHECK_COOLDOWN で変更可。手動の前景実行には掛からない）。
 # 注意:
 #   - 実行のたびに Claude の利用枠を消費する。間隔は利用枠と相談して決めること
-#   - 対象はトップレベル投稿のみ。スレッド返信の新着は検知しない
+#   - 直近20件のトップレベル投稿とそのスレッドを見て、最後の依頼投稿の後に
+#     「【Duet】」返信が無いものだけを実行する（追記・続きも対象）
 #   - --dry-run で、Claude を呼ばずにプロンプトだけ表示できる
 set -euo pipefail
 
@@ -46,7 +48,7 @@ case "${1:-}" in
   async|--async)
     # a.ze.gs（altd）から叩かれたとき用。altd を長時間塞がないよう
     # バックグラウンドで前景実行を起動して即座に復帰する。
-    COOLDOWN="${SLACK_DUET_CHECK_COOLDOWN:-600}"
+    COOLDOWN="${SLACK_DUET_CHECK_COOLDOWN:-60}"
     [[ "$COOLDOWN" =~ ^[0-9]+$ ]] || COOLDOWN=600
     NOW="$(date +%s)"
     LAST_RUN=0
@@ -86,28 +88,23 @@ if ! flock -n 9; then
   exit 0
 fi
 
-if [[ "$LAST_TS" == "0" ]]; then
-  READ_HOW="読むときは limit=20 としてください（初回のため最新20件が対象です）。"
-else
-  READ_HOW="読むときは limit=20、oldest=${LAST_TS} としてください。"
-fi
-
-PROMPT="Slack MCP の slack_read_channel で、チャンネルID ${CHANNEL_ID}（#duet）を読み、Message TS が ${LAST_TS} より大きい新しい投稿だけを報告してください。
-- ${READ_HOW}
-- チャンネル参加などのシステムメッセージは除外してください。
-- 新しい投稿があれば、各投稿を「- [YYYY-MM-DD HH:MM JST] 投稿者: 本文」の形式で古い順に出力してください。
-- 新しい投稿がなければ「新しい投稿はありません。」とだけ出力してください。
-- 最終行に、確認した中で最大の Message TS を「LAST_TS=<値>」の形式で必ず出力してください。新しい投稿がなければ LAST_TS=${LAST_TS} としてください。
-- Slack への投稿・返信・リアクションは一切しないでください。読み取りのみです。"
+PROMPT="あなたは Claude Duet です。Slack MCP でチャンネルID ${CHANNEL_ID}（#duet）を読み、未返信の依頼を実行して返信してください。
+- slack_read_channel で limit=20 として直近のトップレベル投稿を読み、チャンネル参加などのシステムメッセージは除外してください。
+- 対象は、Message TS が ${LAST_TS} より大きいトップレベル投稿と、スレッド内に ${LAST_TS} より大きい依頼投稿があるものです。それ以外は過去分として触らないでください。
+- 各投稿について slack_read_thread でスレッドを読み、「【Duet】」で始まる返信が最後の依頼投稿より後に無いものだけを未返信として扱ってください。既に返信済みのものには触らないでください。
+- 未返信の依頼は古い順に実行してください。依頼本文が会話の続きの場合は、スレッド内のこれまでの依頼と「【Duet】」返信を文脈として読んでください。
+- 実行結果は slack_send_message で、その依頼投稿のスレッド（thread_ts はトップレベル投稿の Message TS）に「【Duet】」で始まる返信として投稿してください。本文は依頼者への回答そのものにし、作業報告の前置きは付けないでください。
+- 未返信の依頼がなければ、Slack へは何も投稿しないでください。
+- 最後に、処理した依頼の件数と、確認した中で最大の Message TS を「LAST_TS=<値>」の形式で最終行に出力してください。新しい投稿がなければ LAST_TS=${LAST_TS} としてください。"
 
 if [[ "${1:-}" == "--dry-run" ]]; then
-  echo "claude -p <以下のプロンプト> --allowedTools mcp__claude_ai_Slack__slack_read_channel"
+  echo "claude -p <以下のプロンプト> --allowedTools mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message"
   echo "---"
   printf '%s\n' "$PROMPT"
   exit 0
 fi
 
-if ! OUT="$(claude -p "$PROMPT" --allowedTools "mcp__claude_ai_Slack__slack_read_channel" < /dev/null 2>&1)"; then
+if ! OUT="$(claude -p "$PROMPT" --allowedTools "mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message" < /dev/null 2>&1)"; then
   printf '%s\n' "$OUT" >&2
   echo "error: claude -p が失敗したため、確認済み位置は更新していません。" >&2
   exit 1
