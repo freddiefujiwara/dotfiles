@@ -63,8 +63,8 @@ case "${1:-}" in
     printf '%s\n' "$NOW" > "$STATE_DIR/last_run"
     mkdir -p "$HOME/.logs"
     SELF="${BASH_SOURCE[0]}"
-    [[ -x "$SELF" ]] || SELF="$HOME/.bin/slack-duet-check"
-    nohup bash -c 'echo "[$(date "+%F %T %Z")] slack-duet-check start"; exec "$1"' _ "$SELF" \
+    [[ -f "$SELF" ]] || SELF="$HOME/.bin/slack-duet-check"
+    nohup bash -c 'echo "[$(date "+%F %T %Z")] slack-duet-check start"; exec bash "$1"' _ "$SELF" \
       >> "$HOME/.logs/slack-duet-check.log" 2>&1 < /dev/null &
     echo "slack-duet-check をバックグラウンドで開始しました（pid $!）。結果は ~/.logs/slack-duet-check.log"
     exit 0
