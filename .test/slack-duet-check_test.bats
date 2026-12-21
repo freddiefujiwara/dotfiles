@@ -131,6 +131,7 @@ LAST_TS=999.000009"
     'mcp__claude_ai_Google_Drive__read_file_content' \
     'mcp__claude_ai_Google_Drive__get_file_metadata' \
     'Bash(gh pr merge:*)' \
+    'Bash(gh pr create:*)' \
     'mcp__claude_ai_Gmail__send_message' \
     'mcp__claude_ai_Gmail__reply' \
     ',Read,Edit,Write,' \
