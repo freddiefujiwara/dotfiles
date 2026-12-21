@@ -87,7 +87,7 @@ if [ -z "${DOTFILES_SKIP_MISE:-}" ]; then
   export PATH="$HOME/.local/bin:$PATH"
   if command -v mise >/dev/null 2>&1; then
     grep -q "mise activate" "$HOME/.bashrc" 2>/dev/null || echo 'eval "$(~/.local/bin/mise activate bash)"' >> "$HOME/.bashrc"
-    mise use -g node@24 python@3.14 || true
+    mise use -g node@24 python@3.14 gh@latest || true
     [ -f "$dotfiles_dir/requirements.txt" ] && mise exec -- pip install -q -r "$dotfiles_dir/requirements.txt" || true
     [ -f "$dotfiles_dir/package.json" ] && mise exec -- npm install -g $(python3 -c 'import json,sys;print(" ".join(f"{k}@{v}" for k,v in json.load(open(sys.argv[1]))["dependencies"].items()))' "$dotfiles_dir/package.json") || true
   fi
