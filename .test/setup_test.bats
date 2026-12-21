@@ -122,7 +122,7 @@ EOS
   echo '{"dependencies":{"altd":"^0.2.2"}}' > "$DOTFILES_DIR/package.json"
   run bash "$SCRIPT"
   [ "$status" -eq 0 ]
-  grep -q "use -g node@24 python@3.14" "$HOME/mise.log"
+  grep -q "use -g node@24 python@3.14 gh@latest" "$HOME/mise.log"
   grep -q "exec -- pip install" "$HOME/mise.log"
   grep -q "exec -- npm install -g altd@\^0.2.2" "$HOME/mise.log"
   grep -q "mise activate" "$HOME/.bashrc"
