@@ -135,7 +135,13 @@ LAST_TS=999.000009"
     'mcp__claude_ai_Gmail__send_message' \
     'mcp__claude_ai_Gmail__reply' \
     ',Read,Edit,Write,' \
-    'Bash(curl:*)' \n    'Bash(git status:*)' \n    'Bash(git pull:*)' \n    'Bash(bats:*)' \n    'Bash(npm test:*)' \n    ',Glob,Grep,'; do
+    'Bash(curl:*)' \
+    'Bash(git clone:*)' \
+    'Bash(git status:*)' \
+    'Bash(git pull:*)' \
+    'Bash(bats:*)' \
+    'Bash(npm test:*)' \
+    ',Glob,Grep,'; do
     [[ "$output" == *"$tool"* ]]
   done
   [[ "$output" != *"Google_Drive__create_file"* ]]
