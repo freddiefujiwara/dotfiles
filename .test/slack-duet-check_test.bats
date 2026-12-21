@@ -120,7 +120,7 @@ LAST_TS=999.000009"
   [ "$status" -eq 2 ]
 }
 
-@test "allowed tools include read-only GitHub and Drive tools only" {
+@test "allowed tools include GitHub, Drive and write tools" {
   run bash "$SCRIPT" --dry-run
   [ "$status" -eq 0 ]
   for tool in \
@@ -129,11 +129,14 @@ LAST_TS=999.000009"
     'Bash(gh pr checks:*)' \
     'mcp__claude_ai_Google_Drive__search_files' \
     'mcp__claude_ai_Google_Drive__read_file_content' \
-    'mcp__claude_ai_Google_Drive__get_file_metadata'; do
+    'mcp__claude_ai_Google_Drive__get_file_metadata' \
+    'Bash(gh pr merge:*)' \
+    'mcp__claude_ai_Gmail__send_message' \
+    'mcp__claude_ai_Gmail__reply' \
+    ',Read,Edit,Write,' \
+    'Bash(curl:*)'; do
     [[ "$output" == *"$tool"* ]]
   done
-  [[ "$output" != *"gh pr merge"* ]]
-  [[ "$output" != *"Bash(curl"* ]]
   [[ "$output" != *"Google_Drive__create_file"* ]]
   [[ "$output" != *"Google_Drive__download_file_content"* ]]
   [[ "$output" != *"Google_Drive__share_file"* ]]

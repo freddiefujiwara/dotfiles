@@ -8,6 +8,8 @@
 #   - claude.ai Slack MCP が接続済みであること（claude mcp list で確認）
 #   - Googleカレンダー読み取り・WebSearch・WebFetch・GitHub PR読み取り・
 #     Google Drive読み取り（Docs本文含む）も --allowedTools で許可する
+#   - 本人指示（2026-12-21）で、PRマージ・Gmail送信/返信・ファイル編集
+#     （Read/Edit/Write）・curl も許可する
 # 設定:
 #   - ~/.config/slack-duet-check/channel-id に #duet のチャンネルID（mode 600）
 #     ※ チャンネルIDをこのスクリプト（dotfiles収録候補）に直接書かないため
@@ -100,13 +102,13 @@ PROMPT="あなたは Claude Duet です。Slack MCP でチャンネルID ${CHANN
 - 最後に、処理した依頼の件数と、確認した中で最大の Message TS を「LAST_TS=<値>」の形式で最終行に出力してください。新しい投稿がなければ LAST_TS=${LAST_TS} としてください。"
 
 if [[ "${1:-}" == "--dry-run" ]]; then
-  echo "claude -p <以下のプロンプト> --allowedTools mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,WebSearch,WebFetch,Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),mcp__claude_ai_Google_Drive__search_files,mcp__claude_ai_Google_Drive__read_file_content,mcp__claude_ai_Google_Drive__get_file_metadata"
+  echo "claude -p <以下のプロンプト> --allowedTools mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,WebSearch,WebFetch,Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),mcp__claude_ai_Google_Drive__search_files,mcp__claude_ai_Google_Drive__read_file_content,mcp__claude_ai_Google_Drive__get_file_metadata,Bash(gh pr merge:*),mcp__claude_ai_Gmail__send_message,mcp__claude_ai_Gmail__reply,Read,Edit,Write,Bash(curl:*)"
   echo "---"
   printf '%s\n' "$PROMPT"
   exit 0
 fi
 
-if ! OUT="$(claude -p "$PROMPT" --allowedTools "mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,WebSearch,WebFetch,Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),mcp__claude_ai_Google_Drive__search_files,mcp__claude_ai_Google_Drive__read_file_content,mcp__claude_ai_Google_Drive__get_file_metadata" < /dev/null 2>&1)"; then
+if ! OUT="$(claude -p "$PROMPT" --allowedTools "mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,WebSearch,WebFetch,Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),mcp__claude_ai_Google_Drive__search_files,mcp__claude_ai_Google_Drive__read_file_content,mcp__claude_ai_Google_Drive__get_file_metadata,Bash(gh pr merge:*),mcp__claude_ai_Gmail__send_message,mcp__claude_ai_Gmail__reply,Read,Edit,Write,Bash(curl:*)" < /dev/null 2>&1)"; then
   printf '%s\n' "$OUT" >&2
   echo "error: claude -p が失敗したため、確認済み位置は更新していません。" >&2
   exit 1
