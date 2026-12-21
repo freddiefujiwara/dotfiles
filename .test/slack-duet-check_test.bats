@@ -103,6 +103,9 @@ LAST_TS=999.000009"
   run bash "$SCRIPT" --dry-run
   [ "$status" -eq 0 ]
   [[ "$output" == *"C0000000000"* ]]
+  [[ "$output" == *"mcp__claude_ai_Google_Calendar__list_events"* ]]
+  [[ "$output" == *"mcp__claude_ai_Google_Calendar__list_calendars"* ]]
+  [[ "$output" == *",WebSearch,WebFetch"* ]]
   [ ! -e "$FAKE_CLAUDE_CALLS" ]
 }
 

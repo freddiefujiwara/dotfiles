@@ -6,6 +6,8 @@
 # 前提:
 #   - Claude Code が mise shims 経由で使えること
 #   - claude.ai Slack MCP が接続済みであること（claude mcp list で確認）
+#   - Googleカレンダー読み取り・WebSearch・WebFetch・GitHub PR読み取り・
+#     Google Drive読み取り（Docs本文含む）も --allowedTools で許可する
 # 設定:
 #   - ~/.config/slack-duet-check/channel-id に #duet のチャンネルID（mode 600）
 #     ※ チャンネルIDをこのスクリプト（dotfiles収録候補）に直接書かないため
