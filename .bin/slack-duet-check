@@ -9,7 +9,8 @@
 #   - Googleカレンダー読み取り・WebSearch・WebFetch・GitHub PR読み取り・
 #     Google Drive読み取り（Docs本文含む）も --allowedTools で許可する
 #   - 本人指示（2026-12-21）で、PRマージ・Gmail送信/返信・ファイル編集
-#     （Read/Edit/Write）・curl も許可する
+#     （Read/Edit/Write）・curl・PR作成・テスト実行・git操作も許可し、
+#     開発の一連の流れが自動応答で回る形にする
 # 設定:
 #   - ~/.config/slack-duet-check/channel-id に #duet のチャンネルID（mode 600）
 #     ※ チャンネルIDをこのスクリプト（dotfiles収録候補）に直接書かないため
@@ -102,13 +103,13 @@ PROMPT="あなたは Claude Duet です。Slack MCP でチャンネルID ${CHANN
 - 最後に、処理した依頼の件数と、確認した中で最大の Message TS を「LAST_TS=<値>」の形式で最終行に出力してください。新しい投稿がなければ LAST_TS=${LAST_TS} としてください。"
 
 if [[ "${1:-}" == "--dry-run" ]]; then
-  echo "claude -p <以下のプロンプト> --allowedTools mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,WebSearch,WebFetch,Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),mcp__claude_ai_Google_Drive__search_files,mcp__claude_ai_Google_Drive__read_file_content,mcp__claude_ai_Google_Drive__get_file_metadata,Bash(gh pr merge:*),Bash(gh pr create:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git switch:*),mcp__claude_ai_Gmail__send_message,mcp__claude_ai_Gmail__reply,Read,Edit,Write,Bash(curl:*)"
+  echo "claude -p <以下のプロンプト> --allowedTools mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,WebSearch,WebFetch,Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),mcp__claude_ai_Google_Drive__search_files,mcp__claude_ai_Google_Drive__read_file_content,mcp__claude_ai_Google_Drive__get_file_metadata,Bash(gh pr merge:*),Bash(gh pr create:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git switch:*),mcp__claude_ai_Gmail__send_message,mcp__claude_ai_Gmail__reply,Read,Edit,Write,Bash(curl:*),Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git branch:*),Bash(git fetch:*),Bash(git pull:*),Bash(git rebase:*),Bash(bats:*),Bash(./test.sh:*),Bash(npm test:*),Bash(npm run:*),Bash(npx:*),Bash(pytest:*),Bash(python3 -m pytest:*)"
   echo "---"
   printf '%s\n' "$PROMPT"
   exit 0
 fi
 
-if ! OUT="$(claude -p "$PROMPT" --allowedTools "mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,WebSearch,WebFetch,Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),mcp__claude_ai_Google_Drive__search_files,mcp__claude_ai_Google_Drive__read_file_content,mcp__claude_ai_Google_Drive__get_file_metadata,Bash(gh pr merge:*),Bash(gh pr create:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git switch:*),mcp__claude_ai_Gmail__send_message,mcp__claude_ai_Gmail__reply,Read,Edit,Write,Bash(curl:*)" < /dev/null 2>&1)"; then
+if ! OUT="$(claude -p "$PROMPT" --allowedTools "mcp__claude_ai_Slack__slack_read_channel,mcp__claude_ai_Slack__slack_read_thread,mcp__claude_ai_Slack__slack_send_message,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,WebSearch,WebFetch,Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr checks:*),mcp__claude_ai_Google_Drive__search_files,mcp__claude_ai_Google_Drive__read_file_content,mcp__claude_ai_Google_Drive__get_file_metadata,Bash(gh pr merge:*),Bash(gh pr create:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git switch:*),mcp__claude_ai_Gmail__send_message,mcp__claude_ai_Gmail__reply,Read,Edit,Write,Bash(curl:*),Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git branch:*),Bash(git fetch:*),Bash(git pull:*),Bash(git rebase:*),Bash(bats:*),Bash(./test.sh:*),Bash(npm test:*),Bash(npm run:*),Bash(npx:*),Bash(pytest:*),Bash(python3 -m pytest:*)" < /dev/null 2>&1)"; then
   printf '%s\n' "$OUT" >&2
   echo "error: claude -p が失敗したため、確認済み位置は更新していません。" >&2
   exit 1
