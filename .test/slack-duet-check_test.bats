@@ -116,3 +116,27 @@ LAST_TS=999.000009"
   run bash "$SCRIPT" --bogus
   [ "$status" -eq 2 ]
 }
+
+@test "allowed tools include read-only GitHub and Drive tools only" {
+  run bash "$SCRIPT" --dry-run
+  [ "$status" -eq 0 ]
+  for tool in \
+    'Bash(gh pr list:*)' \
+    'Bash(gh pr view:*)' \
+    'Bash(gh pr checks:*)' \
+    'mcp__claude_ai_Google_Drive__search_files' \
+    'mcp__claude_ai_Google_Drive__read_file_content' \
+    'mcp__claude_ai_Google_Drive__get_file_metadata'; do
+    [[ "$output" == *"$tool"* ]]
+  done
+  [[ "$output" != *"gh pr merge"* ]]
+  [[ "$output" != *"Bash(curl"* ]]
+  [[ "$output" != *"Google_Drive__create_file"* ]]
+  [[ "$output" != *"Google_Drive__download_file_content"* ]]
+  [[ "$output" != *"Google_Drive__share_file"* ]]
+
+  run bash "$SCRIPT"
+  [ "$status" -eq 0 ]
+  grep -F 'Bash(gh pr checks:*)' "$FAKE_CLAUDE_ARGS"
+  grep -F 'mcp__claude_ai_Google_Drive__read_file_content' "$FAKE_CLAUDE_ARGS"
+}
