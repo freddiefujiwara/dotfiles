@@ -1,43 +1,76 @@
 #!/usr/bin/env python3
-import json, pathlib, re, urllib.request
+"""Bidirectional whiteboard board sync between ze and GAS (1-minute cron).
 
-home = pathlib.Path.home()
-ze_board = home / '.local/share/whiteboard/board.json'
-state_file = home / '.local/state/whiteboard-sync/last'
-gas_url = 'https://script.google.com/macros/s/AKfycbwCfHakfs0G9-pJYF3VgmSp_TQji7XrNGiodsup08bmBDPr9fdKA39X5M4MAI3BHR1t/exec'
+The newer side wins: if the GAS board revision is newer than the ze file,
+pull it to ze; otherwise, if the ze file changed since the last sync,
+push it to GAS. Both POSTs carry a token (magic token for GAS, write key
+for ze); token values are read from local files, never stored here.
+"""
+import json
+import pathlib
+import re
+import urllib.request
+
+GAS_URL = 'https://script.google.com/macros/s/AKfycbwCfHakfs0G9-pJYF3VgmSp_TQji7XrNGiodsup08bmBDPr9fdKA39X5M4MAI3BHR1t/exec'
+ZE_URL = 'http://127.0.0.1:8911/'
+
 
 def post(url, body):
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  headers={'Content-Type': 'text/plain'})
     return json.loads(urllib.request.urlopen(req, timeout=30).read())
 
-share = (home / 'gd/Downloads/health_share_url.txt').read_text()
-token = re.search(r'#magic=([0-9a-f]+)', share).group(1)
-write_key = (home / '.config/whiteboard/write-key').read_text().strip()
 
-ze_mtime_ms = int(ze_board.stat().st_mtime * 1000)
-state = state_file.read_text().strip() if state_file.exists() else ''
+def read_token(share_text):
+    match = re.search(r'#magic=([0-9a-f]+)', share_text)
+    if not match:
+        raise ValueError('magic token not found in share file')
+    return match.group(1)
 
-# GAS -> ze (GAS newer than last sync and newer than ze file)
-gas = post(gas_url, {'action': 'read', 'token': token})
-if gas.get('ok') and gas.get('rev') and gas['rev'] != state:
-    gas_rev_ms = int(gas['rev'])
-    if gas_rev_ms > ze_mtime_ms:
-        res = post('http://127.0.0.1:8911/', {'key': write_key, 'board': gas['board']})
-        if res.get('ok'):
-            state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text(str(int(ze_board.stat().st_mtime * 1000)))
-            print('pulled from GAS', gas['rev'])
-            raise SystemExit(0)
 
-# ze -> GAS
-mtime = str(ze_mtime_ms)
-if state == mtime:
-    raise SystemExit(0)
-board = json.loads(ze_board.read_text())
-res = post(gas_url, {'key': token, 'board': board})
-if not res.get('ok'):
-    raise SystemExit(f"sync failed: {res}")
-state_file.parent.mkdir(parents=True, exist_ok=True)
-state_file.write_text(mtime)
-print('synced to GAS', res.get('rev'))
+def write_state(state_file, value):
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(value)
+
+
+def sync(ze_board, state_file, token, write_key,
+         gas_url=GAS_URL, ze_url=ZE_URL, post_fn=post, log=print):
+    """Sync one round. Returns 'pulled', 'synced', or 'unchanged'."""
+    ze_mtime_ms = int(ze_board.stat().st_mtime * 1000)
+    state = state_file.read_text().strip() if state_file.exists() else ''
+
+    # GAS -> ze (GAS newer than last sync and newer than ze file)
+    gas = post_fn(gas_url, {'action': 'read', 'token': token})
+    if gas.get('ok') and gas.get('rev') and gas['rev'] != state:
+        if int(gas['rev']) > ze_mtime_ms:
+            res = post_fn(ze_url, {'key': write_key, 'board': gas['board']})
+            if res.get('ok'):
+                write_state(state_file, str(int(ze_board.stat().st_mtime * 1000)))
+                log('pulled from GAS', gas['rev'])
+                return 'pulled'
+
+    # ze -> GAS
+    mtime = str(ze_mtime_ms)
+    if state == mtime:
+        return 'unchanged'
+    board = json.loads(ze_board.read_text())
+    res = post_fn(gas_url, {'key': token, 'board': board})
+    if not res.get('ok'):
+        raise SystemExit(f"sync failed: {res}")
+    write_state(state_file, mtime)
+    log('synced to GAS', res.get('rev'))
+    return 'synced'
+
+
+def main(home=None, post_fn=post):
+    home = pathlib.Path.home() if home is None else home
+    token = read_token((home / 'gd/Downloads/health_share_url.txt').read_text())
+    write_key = (home / '.config/whiteboard/write-key').read_text().strip()
+    sync(home / '.local/share/whiteboard/board.json',
+         home / '.local/state/whiteboard-sync/last',
+         token, write_key, post_fn=post_fn)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
