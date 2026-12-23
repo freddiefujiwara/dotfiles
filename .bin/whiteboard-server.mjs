@@ -1,0 +1,93 @@
+#!/usr/bin/env node
+// whiteboard realtime server: POST board JSON (key auth), GET latest, SSE push.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+const PORT = 8911;
+const DIR = path.join(os.homedir(), '.local/share/whiteboard');
+const BOARD_FILE = path.join(DIR, 'board.json');
+const KEY_FILE = path.join(os.homedir(), '.config/whiteboard/write-key');
+const VIEW_FILE = path.join(os.homedir(), '.config/whiteboard/view-token');
+fs.mkdirSync(DIR, { recursive: true });
+let key = '';
+try { key = fs.readFileSync(KEY_FILE, 'utf8').trim(); } catch {}
+if (!key || key.length < 32) { console.error('write key missing/short'); process.exit(1); }
+let viewToken=''; try { viewToken = fs.readFileSync(VIEW_FILE,'utf8').trim(); } catch {}
+if (!viewToken || viewToken.length < 32) { console.error('view token missing/short'); process.exit(1); }
+
+let board = null, rev = '0';
+try {
+  const raw = fs.readFileSync(BOARD_FILE, 'utf8');
+  board = validate(JSON.parse(raw));
+  rev = String(Math.floor(fs.statSync(BOARD_FILE).mtimeMs));
+} catch {}
+
+function validate(s) {
+  if (!s || s.demo !== true || s.schema !== 1 || !Array.isArray(s.objects) || s.objects.length > 50) throw Error('invalid board');
+  const orientation = s.orientation;
+  if (orientation !== undefined && orientation !== 'landscape' && orientation !== 'portrait') throw Error('invalid orientation');
+  const seen = new Set();
+  return { schema: 1, demo: true, ...(orientation === undefined ? {} : { orientation }), objects: s.objects.map(o => {
+    if (!o || typeof o.id !== 'string' || !/^[\w-]{1,40}$/.test(o.id) || seen.has(o.id) || !['rect','text','line','image'].includes(o.type)) throw Error('invalid object');
+    seen.add(o.id);
+    const { id, type, x, y, w, h, color = '#214267', text = '', src } = o;
+    if ([x,y,w,h].some(n => typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 1800) || w <= 0 || h <= 0 || !/^#[0-9a-f]{6}$/i.test(color) || typeof text !== 'string' || text.length > 200) throw Error('invalid geometry');
+    if (type === 'image' && (typeof src !== 'string' || src.length > 120000 || !/^data:image\/(png|jpeg|webp);base64,[0-9A-Za-z+/]+=*$/.test(src))) throw Error('invalid image');
+    return { id, type, x, y, w, h, color, text, ...(type === 'image' ? { src } : {}) };
+  }) };
+}
+
+const clients = new Set();
+function payload() { return JSON.stringify({ ok: true, rev, board, serverTime: Date.now() }); }
+function broadcast() {
+  const msg = `data: ${payload()}\n\n`;
+  for (const res of clients) { try { res.write(msg); } catch {} }
+}
+setInterval(() => { for (const res of clients) { try { res.write(': ping\n\n'); } catch {} } }, 25000);
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  res.setHeader('Access-Control-Allow-Origin', 'https://freddiefujiwara.com');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Cache-Control', 'no-store');
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+  const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+
+  if (req.method === 'GET' && url.searchParams.get('t') !== viewToken) return json(404, { ok: false, error: 'not found' });
+  if (req.method === 'GET' && url.pathname.endsWith('/events')) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Connection': 'keep-alive', 'X-Accel-Buffering': 'no' });
+    if (board) res.write(`data: ${payload()}\n\n`);
+    clients.add(res);
+    req.on('close', () => clients.delete(res));
+    return;
+  }
+  if (req.method === 'GET') {
+    if (!board) return json(200, { ok: false, error: 'empty' });
+    if (url.searchParams.get('after') === rev) return json(200, { ok: true, rev, unchanged: true });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(payload());
+  }
+  if (req.method === 'POST') {
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 220000) req.destroy(); });
+    req.on('end', () => {
+      try {
+        const body = JSON.parse(raw);
+        if (typeof body.key !== 'string' || body.key !== key) return json(403, { ok: false, error: 'forbidden' });
+        board = validate(body.board);
+        rev = String(Date.now());
+        fs.writeFileSync(BOARD_FILE, JSON.stringify(board));
+        broadcast();
+        const syncFile = process.env.WHITEBOARD_SYNC_FILE;
+        if (syncFile) fs.writeFile(syncFile, JSON.stringify(board), () => {});
+        return json(200, { ok: true, rev });
+      } catch { return json(400, { ok: false, error: 'invalid request' }); }
+    });
+    return;
+  }
+  json(404, { ok: false, error: 'not found' });
+});
+server.listen(PORT, '127.0.0.1', () => console.log(`whiteboard-server on 127.0.0.1:${PORT}`));
