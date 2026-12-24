@@ -73,9 +73,9 @@ def main():
                 result={"ok":True,"entries":[{k:v for k,v in x.items() if k!="board"} for x in archive.values()],
                         "deletedIds":[x for x in body["knownIds"] if x in deleted]}
             elif action=="history_get":
-                result={"ok":True,"entry":archive[ident].copy()}
-                if flags.get("wrong_snapshot_id"): result["entry"]["id"]="a"*64
-                if flags["bad_snapshot"]: result["entry"]["board"]={"schema":1,"demo":True,"objects":[]}
+                result={"ok":True,"entry":archive[ident].copy(),"editable":True} if ident in archive else {"ok":False,"error":"not found"}
+                if flags.get("wrong_snapshot_id") and result.get("entry"): result["entry"]["id"]="a"*64
+                if flags["bad_snapshot"] and result.get("entry"): result["entry"]["board"]={"schema":1,"demo":True,"objects":[]}
             elif action=="history_put":
                 ident=remember(body["board"],body["rev"])
                 result={"ok":True,"retained":True,"entry":{"id":ident}}
@@ -223,34 +223,28 @@ def main():
         assert request({**payload,"token":"wrong","key":KEY})[0]==403
         assert request({**payload,"expectedContentId":"invalid"})[0]==400
         assert len(gas_calls)==calls
+        # Prime the edit authorization; block GAS to prove SSE and the response
+        # do not wait for persistence. An isolated failure survives restart.
+        assert request({"action":"history_get","token":VIEW,"id":ident,"edit":True})[1]["editable"]
         flags["fail_update"]=True
-        assert request(payload)[1]["error"]=="busy"
-        assert request({"action":"read_view","token":VIEW,"historyAfter":cursor})[1]["historyCursor"]==cursor
-        flags["fail_update"]=False
         with urllib.request.urlopen(url,timeout=2) as one, urllib.request.urlopen(url,timeout=2) as two:
             assert sse_data(one)["rev"]==base["rev"]
             assert sse_data(two)["rev"]==base["rev"]
             code,done=request(payload)
-            assert code==200 and done["entry"]["id"]==ident and done["entry"]["contentId"]==digest(edit)
+            assert code==200 and done["pending"] and done["entry"]["contentId"]==digest(edit)
             notice=sse_data(one)
-            assert notice==sse_data(two) and notice["action"]=="history_updated" and notice["id"]==ident
-            assert notice["cursor"]>cursor
+            assert notice==sse_data(two) and notice["entry"]["board"]==edit and notice["pending"]
+            assert archive[ident]["board"]==original
+            local=request({"action":"history_get","token":VIEW,"id":ident})[1]
+            assert local["pending"] and local["entry"]["board"]==edit
+            assert request({"action":"history_list","token":VIEW,"knownIds":[ident]})[1]["entries"][-1]["contentId"]==digest(edit)
             after=request({"action":"read_view","token":VIEW,"after":base["rev"],"historyAfter":cursor})[1]
             assert after["unchanged"] and after["historyChanged"]==notice
-            assert "historyChanged" not in request({"action":"read_view","token":VIEW})[1]
-            assert "historyChanged" not in request({"action":"read_view","token":VIEW,"historyAfter":notice["cursor"]})[1]
             assert request({**payload,"board":original})[1]["error"]=="history conflict"
-            assert request(payload)[1]["ok"]  # safe identical retry
-            assert sse_data(one)["cursor"]>notice["cursor"]
-            assert sse_data(two)["cursor"]>notice["cursor"]
-        flags["bad_update"]=True
-        cursor=request({"action":"read_view","token":VIEW})[1]["historyCursor"]
-        assert request(payload)[0]==502
-        assert request({"action":"read_view","token":VIEW,"historyAfter":cursor})[1]["historyCursor"]==cursor
-        flags["bad_update"]=False
-        assert archive[ident]["board"]==edit
+            assert request(payload)[1]["pending"]
+            assert request({"action":"delete_history","token":VIEW,"id":ident})[0]==409
         assert (board_file.read_bytes(),board_file.stat().st_mtime_ns)==before
-        archive.pop(ident)
+        assert json.loads((board_file.parent/"history-outbox.json").read_text())[0]["entry"]["id"]==ident
         # A process restart must not make a delayed fallback publish twice.
         proc.terminate();proc.wait(timeout=5)
         proc=subprocess.Popen(["node",str(SERVER)],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
@@ -259,6 +253,12 @@ def main():
             with socket.socket() as sock:
                 if sock.connect_ex(("127.0.0.1",8911))==0:break
         else:raise AssertionError("server restart failed")
+        flags["fail_update"]=False
+        for _ in range(50):
+            if archive[ident]["board"]==edit and not json.loads((board_file.parent/"history-outbox.json").read_text()):break
+            time.sleep(.1)
+        else:raise AssertionError("durable history edit not saved after restart")
+        archive.pop(ident)
         assert publish(legacy,id2,t2)[1]["duplicate"]
         assert publish(board,id1,t)[1]["superseded"]
         assert "orientation" not in get_board()

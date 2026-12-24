@@ -60,16 +60,37 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-HTTPServer(("127.0.0.1", 18799), Handler).serve_forever()
+server = HTTPServer(("127.0.0.1", 0), Handler)
+# HTTPServer has bound and started listening before publishing the port.
+port_file = os.environ["PORT_FILE"]
+with open(port_file + ".tmp", "w", encoding="ascii") as fh:
+    fh.write(str(server.server_port) + "\n")
+os.replace(port_file + ".tmp", port_file)
+server.serve_forever()
 EOF
-  PAYLOAD_FILE="$PAYLOAD_FILE" python3 "$BATS_TEST_TMPDIR/stub.py" &
+  local port_file="$BATS_TEST_TMPDIR/stub.port" port
+  PAYLOAD_FILE="$PAYLOAD_FILE" PORT_FILE="$port_file" python3 "$BATS_TEST_TMPDIR/stub.py" &
   STUB_PID=$!
-  printf '{"payload_url": "http://127.0.0.1:18799/exec", "token": "test-token"}' \
+  # Wait on readiness rather than assuming the child starts before mail-send.
+  for _ in {1..100}; do
+    [[ -s "$port_file" ]] && break
+    kill -0 "$STUB_PID" 2>/dev/null || break
+    sleep 0.05
+  done
+  if [[ ! -s "$port_file" ]]; then
+    echo "mail stub did not start" >&2
+    return 1
+  fi
+  read -r port < "$port_file"
+  printf '{"payload_url": "http://127.0.0.1:%s/exec", "token": "test-token"}' "$port" \
     > "$MAIL_SEND_CONFIG"
 }
 
 teardown() {
-  kill "$STUB_PID" 2>/dev/null || true
+  if [[ -n "${STUB_PID:-}" ]]; then
+    kill "$STUB_PID" 2>/dev/null || true
+    wait "$STUB_PID" 2>/dev/null || true
+  fi
 }
 
 @test "sends the fetched payload and records the attempt" {

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {createHash} from 'node:crypto';
+import {createHistoryQueue} from './whiteboard-history-queue.mjs';
 
 const PORT = 8911;
 const DIR = path.join(os.homedir(), '.local/share/whiteboard');
@@ -12,7 +13,7 @@ const BOARD_FILE = path.join(DIR, 'board.json');
 const POST_META = path.join(DIR, 'post-meta.json');
 const KEY_FILE = path.join(os.homedir(), '.config/whiteboard/write-key');
 const VIEW_FILE = path.join(os.homedir(), '.config/whiteboard/view-token');
-// Same deployment as whiteboard-sync.py. Trusted server configuration only;
+// Trusted history deployment configuration only;
 // callers cannot supply an endpoint or cause credentials to go elsewhere.
 const HISTORY_ENDPOINT = process.env.WHITEBOARD_HISTORY_ENDPOINT ||
   'https://script.google.com/macros/s/AKfycbwCfHakfs0G9-pJYF3VgmSp_TQji7XrNGiodsup08bmBDPr9fdKA39X5M4MAI3BHR1t/exec';
@@ -67,9 +68,9 @@ function broadcastDisplay(id){
 function historyState(after){
   return {historyCursor,...(historyCommand&&Number.isSafeInteger(after)&&after<historyCursor?{historyChanged:historyCommand}:{})};
 }
-function broadcastHistory(id){
+function broadcastHistory(id,entry=null,pending=false,error){
   historyCursor=Math.max(Date.now(),historyCursor+1);
-  historyCommand={action:'history_updated',id,cursor:historyCursor};
+  historyCommand={action:'history_updated',id,cursor:historyCursor,...(entry?{entry,pending}:{}),...(error?{error}:{})};
   const msg=`data: ${JSON.stringify(historyCommand)}\n\n`;
   for(const res of clients){try{res.write(msg);}catch{}}
 }
@@ -113,27 +114,66 @@ async function lookupHistory(id){
   return list;
 }
 
-// Only the existing viewer token may edit. Preserve GAS's compare-and-swap
-// result and announce the change only after durable archive confirmation.
-async function updateHistory(body,json){
-  if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
-  if(!validHistoryId(body.id)||!validHistoryId(body.expectedContentId))
-    return json(400,{ok:false,error:'invalid history update'});
-  const next=validate(body.board);
-  try{
-    const result=await gasRequest('history_update',{id:body.id,expectedContentId:body.expectedContentId,board:next});
-    if(result?.ok===false)return json(200,{ok:false,error:result.error});
-    const entry=result?.entry;
-    if(result?.ok!==true||entry?.id!==body.id||(entry.contentId??entry.id)!==hash(next))
-      throw Error('history update unconfirmed');
-    broadcastHistory(body.id);
-    return json(200,{ok:true,entry});
-  }catch{return json(502,{ok:false,error:'history update unconfirmed'});}
+// The queue is persisted before acknowledging or notifying. GAS is a
+// background destination, not on the notification's critical path.
+const QUEUE_FILE=path.join(DIR,'history-outbox.json');
+const queue=createHistoryQueue({
+ load:()=>{try{return JSON.parse(fs.readFileSync(QUEUE_FILE,'utf8'));}catch(e){if(e.code==='ENOENT')return [];throw e;}},
+ save:jobs=>{fs.writeFileSync(QUEUE_FILE+'.tmp',JSON.stringify(jobs),{mode:0o600});fs.renameSync(QUEUE_FILE+'.tmp',QUEUE_FILE);},
+ write:job=>gasRequest('history_update',{id:job.entry.id,expectedContentId:job.expected,board:job.entry.board}),
+ notify:broadcastHistory,hash
+});
+const editCache=new Map();
+async function readHistory(body,json){
+ if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+ if(body.action==='history_list'){
+  const result=await gasRequest('history_list',{knownIds:Array.isArray(body.knownIds)?body.knownIds:[]});
+  if(result.ok){
+   const pending=new Map(queue.entries().map(({board,...entry})=>[entry.id,entry]));
+   result.entries=result.entries.map(entry=>pending.get(entry.id)??entry);
+   result.deletedIds=result.deletedIds.filter(id=>!pending.has(id));
+  }
+  return json(200,result);
+ }
+ if(!validHistoryId(body.id))return json(400,{ok:false,error:'invalid history id'});
+ const pending=queue.pending(body.id);
+ if(pending)return json(200,{ok:true,entry:pending,editable:true,pending:true});
+ const result=await gasRequest('history_get',{id:body.id,...(body.edit===true?{edit:true}:{})});
+ if(result.ok&&body.edit===true&&result.editable===true){
+  if(result.entry?.id!==body.id||hash(validate(result.entry.board))!==(result.entry.contentId??body.id))throw Error('invalid history');
+  editCache.set(body.id,{entry:result.entry,expires:Date.now()+60000});
+ }
+ return json(200,result);
 }
+async function updateHistory(body,json){
+ if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+ if(!validHistoryId(body.id)||!validHistoryId(body.expectedContentId))
+  return json(400,{ok:false,error:'invalid history update'});
+ const next=validate(body.board);
+ try{
+  let entry=queue.pending(body.id);
+  if(!entry){
+   const cached=editCache.get(body.id);
+   if(cached&&cached.expires>Date.now()&&(cached.entry.contentId??cached.entry.id)===body.expectedContentId)entry=cached.entry;
+  }
+  if(!entry){
+   const result=await gasRequest('history_get',{id:body.id,edit:true});
+   if(!result.ok)return json(200,result);
+   if(result.editable!==true)return json(200,{ok:false,error:'history update disabled'});
+   entry=result.entry;
+   if(entry?.id!==body.id||hash(validate(entry.board))!==(entry.contentId??body.id))throw Error('invalid history');
+  }
+  if(deletingHistory)return json(409,{ok:false,error:'history deletion in progress'});
+  const result=queue.accept(entry,body.expectedContentId,next);
+  editCache.delete(body.id);
+  return json(200,result);
+ }catch{return json(502,{ok:false,error:'history update unconfirmed'});}
+}
+queue.kick();
 async function deleteHistory(body,json){
   if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
   if(!validHistoryId(body.id))return json(400,{ok:false,error:'invalid history id'});
-  if(deletingHistory)return json(409,{ok:false,error:'history deletion in progress'});
+  if(deletingHistory||queue.entries().length)return json(409,{ok:false,error:'history synchronization in progress'});
   if(body.expectedRev!==undefined&&body.expectedRev!==rev)return json(409,{ok:false,error:'current board changed'});
   deletingHistory=true;
   const id=body.id;
@@ -216,6 +256,7 @@ const server = http.createServer((req, res) => {
           if (body.after === rev) return json(200, {ok:true,rev,unchanged:true,...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter),...historyState(body.historyAfter)});
           return json(200, {ok:true,rev,board,serverTime:Date.now(),...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter),...historyState(body.historyAfter)});
         }
+        if(['history_get','history_list'].includes(body.action))return await readHistory(body,json);
         if(body.action==='delete_history')return await deleteHistory(body,json);
         // Serialize all live mutations against an in-flight archive deletion.
         // Reads and display-only commands may continue.
@@ -244,6 +285,7 @@ const server = http.createServer((req, res) => {
           : typeof body.key === 'string' && body.key === key;
         if (!authorized) return json(403, { ok: false, error: 'forbidden' });
         if(body.action==='prepare_history_delete'){
+          if(queue.entries().length)return json(409,{ok:false,error:'history synchronization in progress'});
           if(typeof body.id!=='string'||!/^[a-f0-9]{64}$/.test(body.id)||typeof body.expectedRev!=='string')return json(400,{ok:false,error:'invalid delete'});
           if(body.expectedRev!==rev)return json(409,{ok:false,error:'current board changed'});
           if(!board||hash(board)!==body.id)return json(200,{ok:true,rev,replaced:false});
