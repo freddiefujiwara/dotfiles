@@ -104,12 +104,19 @@ const server = http.createServer((req, res) => {
         }
         // The same authenticated viewer already has write_view permission in GAS.
         // Accept it here explicitly so history selection need not pass via GAS.
-        const authorized = ['write_view','publish_view'].includes(body.action)
+        const authorized = ['write_view','publish_view','prepare_history_delete'].includes(body.action)
           ? typeof body.token === 'string' && body.token === viewToken
           : typeof body.key === 'string' && body.key === key;
         if (!authorized) return json(403, { ok: false, error: 'forbidden' });
+        if(body.action==='prepare_history_delete'){
+          if(typeof body.id!=='string'||!/^[a-f0-9]{64}$/.test(body.id)||typeof body.expectedRev!=='string')return json(400,{ok:false,error:'invalid delete'});
+          if(body.expectedRev!==rev)return json(409,{ok:false,error:'current board changed'});
+          if(!board||hash(board)!==body.id)return json(200,{ok:true,rev,replaced:false});
+          if(!body.board)return json(409,{ok:false,error:'replacement required'});
+        }
         const next = validate(body.board);
         const currentTime=Date.now(), digest=hash(next);
+        if(body.action==='prepare_history_delete'&&digest===body.id)return json(400,{ok:false,error:'replacement is same board'});
         if(body.action==='publish_view'){
           if(typeof body.postId!=='string'||!/^[a-f0-9-]{36}$/i.test(body.postId)||!Number.isSafeInteger(body.submittedAt)||body.submittedAt<=0||body.submittedAt>currentTime+60000)return json(400,{ok:false,error:'invalid post'});
           if(lastPost?.postId===body.postId){
@@ -130,7 +137,7 @@ const server = http.createServer((req, res) => {
         broadcast();
         const syncFile = process.env.WHITEBOARD_SYNC_FILE;
         if (syncFile) fs.writeFile(syncFile, JSON.stringify(board), () => {});
-        return json(200, { ok: true, rev });
+        return json(200, { ok: true, rev,...(body.action==='prepare_history_delete'?{replaced:true}:{}) });
       } catch { return json(400, { ok: false, error: 'invalid request' }); }
     });
     return;

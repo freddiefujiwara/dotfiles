@@ -167,6 +167,25 @@ def main():
         assert publish(legacy,id2,t2)[1]["duplicate"]
         assert publish(board,id1,t)[1]["superseded"]
         assert "orientation" not in get_board()
+
+        # Removing the current live figure may replace it only if its exact rev
+        # is still current. Removing an older figure is read-only on this server.
+        import hashlib
+        current=request({"action":"read_view","token":VIEW})[1]
+        current_id=hashlib.sha256(json.dumps(current["board"],separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+        common={"action":"prepare_history_delete","token":VIEW,"id":current_id,"expectedRev":current["rev"]}
+        assert request({**common,"token":"wrong","board":board})[0]==403
+        assert request({**common,"expectedRev":"1","board":board})[0]==409
+        assert request({**common,"id":"bad"})[0]==400
+        assert request(common)[0]==409
+        assert request({**common,"board":legacy})[0]==400
+        old=request({**common,"id":"a"*64})[1]
+        assert not old["replaced"] and old["rev"]==current["rev"]
+        replaced=request({**common,"board":board})[1]
+        assert replaced["ok"] and replaced["replaced"] and get_board()["orientation"]=="portrait"
+        assert int(replaced["rev"])>int(current["rev"])
+        assert request({**common,"board":board})[0]==409
+
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
