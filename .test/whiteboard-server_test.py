@@ -17,10 +17,10 @@ OBJ = [{"id": "bg", "type": "rect", "x": 0, "y": 0, "w": 675, "h": 1200,
         "color": "#ffffff", "text": ""}]
 
 
-def post(board):
+def post(board, **auth):
     req = urllib.request.Request(
         "http://127.0.0.1:8911/",
-        data=json.dumps({"key": KEY, "board": board}).encode(),
+        data=json.dumps({**(auth or {"key": KEY}), "board": board}).encode(),
         headers={"Content-Type": "application/json"},
     )
     try:
@@ -75,6 +75,22 @@ def main():
         legacy = {"schema": 1, "demo": True, "objects": OBJ}
         assert post(legacy) == 200
         assert "orientation" not in get_board()
+        # Browser history uses its existing viewer permission, without a write key.
+        assert post(board, action="write_view", token=VIEW) == 200
+        assert get_board()["orientation"] == "portrait"
+        assert post(legacy, action="write_view", token="wrong") == 403
+        assert post(legacy, action="write_view", token=KEY) == 403
+        assert post(legacy, token=VIEW) == 403
+        assert post(legacy, action="write_view", key=KEY) == 403
+        assert post({**board, "orientation": "diagonal"}, action="write_view", token=VIEW) == 400
+        assert get_board()["orientation"] == "portrait"
+        with urllib.request.urlopen("http://127.0.0.1:8911/?t=" + VIEW) as response:
+            previous = int(json.load(response)["rev"])
+        assert post(legacy, action="write_view", token=VIEW) == 200
+        with urllib.request.urlopen("http://127.0.0.1:8911/?t=" + VIEW) as response:
+            latest = json.load(response)
+        assert int(latest["rev"]) > previous
+        assert "orientation" not in latest["board"]
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
