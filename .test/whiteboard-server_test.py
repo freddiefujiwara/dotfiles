@@ -79,6 +79,19 @@ def main():
             elif action=="history_put":
                 ident=remember(body["board"],body["rev"])
                 result={"ok":True,"retained":True,"entry":{"id":ident}}
+            elif action=="history_update":
+                current=archive.get(ident)
+                if flags.get("fail_update"): result={"ok":False,"error":"busy"}
+                elif current is None: result={"ok":False,"error":"not found"}
+                else:
+                    content=digest(body["board"])
+                    if content!=(current.get("contentId") or ident) and body["expectedContentId"]!=(current.get("contentId") or ident):
+                        result={"ok":False,"error":"history conflict"}
+                    else:
+                        if content!=(current.get("contentId") or ident):
+                            current.update(board=body["board"],contentId=content)
+                        result={"ok":True,"entry":{k:v for k,v in current.items() if k!="board"}}
+                        if flags.get("bad_update"): result["entry"]["contentId"]="f"*64
             elif action=="history_delete":
                 if flags["fail_delete"]: result={"ok":False,"error":"busy"}
                 else:
@@ -199,6 +212,45 @@ def main():
             assert sse_data(two)["id"]=="b"*64
         assert (board_file.read_bytes(),board_file.stat().st_mtime_ns)==before
         assert read_view(VIEW)[1]["rev"]==base["rev"]
+        # Editing existing history is an authenticated GAS CAS, followed by
+        # an independent invalidation on both SSE and read_view; no live mutation.
+        original={**legacy,"objects":[{**OBJ[0],"text":"archive original"}]}
+        edit={**legacy,"objects":[{**OBJ[0],"text":"archive edited"}]}
+        ident=remember(original,int(base["rev"])-1)
+        cursor=request({"action":"read_view","token":VIEW})[1]["historyCursor"]
+        payload={"action":"history_update","token":VIEW,"id":ident,"expectedContentId":ident,"board":edit}
+        calls=len(gas_calls)
+        assert request({**payload,"token":"wrong","key":KEY})[0]==403
+        assert request({**payload,"expectedContentId":"invalid"})[0]==400
+        assert len(gas_calls)==calls
+        flags["fail_update"]=True
+        assert request(payload)[1]["error"]=="busy"
+        assert request({"action":"read_view","token":VIEW,"historyAfter":cursor})[1]["historyCursor"]==cursor
+        flags["fail_update"]=False
+        with urllib.request.urlopen(url,timeout=2) as one, urllib.request.urlopen(url,timeout=2) as two:
+            assert sse_data(one)["rev"]==base["rev"]
+            assert sse_data(two)["rev"]==base["rev"]
+            code,done=request(payload)
+            assert code==200 and done["entry"]["id"]==ident and done["entry"]["contentId"]==digest(edit)
+            notice=sse_data(one)
+            assert notice==sse_data(two) and notice["action"]=="history_updated" and notice["id"]==ident
+            assert notice["cursor"]>cursor
+            after=request({"action":"read_view","token":VIEW,"after":base["rev"],"historyAfter":cursor})[1]
+            assert after["unchanged"] and after["historyChanged"]==notice
+            assert "historyChanged" not in request({"action":"read_view","token":VIEW})[1]
+            assert "historyChanged" not in request({"action":"read_view","token":VIEW,"historyAfter":notice["cursor"]})[1]
+            assert request({**payload,"board":original})[1]["error"]=="history conflict"
+            assert request(payload)[1]["ok"]  # safe identical retry
+            assert sse_data(one)["cursor"]>notice["cursor"]
+            assert sse_data(two)["cursor"]>notice["cursor"]
+        flags["bad_update"]=True
+        cursor=request({"action":"read_view","token":VIEW})[1]["historyCursor"]
+        assert request(payload)[0]==502
+        assert request({"action":"read_view","token":VIEW,"historyAfter":cursor})[1]["historyCursor"]==cursor
+        flags["bad_update"]=False
+        assert archive[ident]["board"]==edit
+        assert (board_file.read_bytes(),board_file.stat().st_mtime_ns)==before
+        archive.pop(ident)
         # A process restart must not make a delayed fallback publish twice.
         proc.terminate();proc.wait(timeout=5)
         proc=subprocess.Popen(["node",str(SERVER)],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
@@ -213,7 +265,6 @@ def main():
 
         # Removing the current live figure may replace it only if its exact rev
         # is still current. Removing an older figure is read-only on this server.
-        import hashlib
         current=request({"action":"read_view","token":VIEW})[1]
         current_id=hashlib.sha256(json.dumps(current["board"],separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
         common={"action":"prepare_history_delete","token":VIEW,"id":current_id,"expectedRev":current["rev"]}
