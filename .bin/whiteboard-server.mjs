@@ -44,6 +44,17 @@ function validate(s) {
 }
 
 const clients = new Set();
+// In-memory cursor only: new viewers do not replay older display commands.
+let displayCursor=Date.now(), displayCommand=null;
+function displayState(after){
+  return {displayCursor,...(displayCommand&&Number.isSafeInteger(after)&&after<displayCursor?{display:displayCommand}:{})};
+}
+function broadcastDisplay(id){
+  displayCursor=Math.max(Date.now(),displayCursor+1);
+  displayCommand={action:'show_history',id,cursor:displayCursor};
+  const msg=`data: ${JSON.stringify(displayCommand)}\n\n`;
+  for(const res of clients){try{res.write(msg);}catch{}}
+}
 function payload() { return JSON.stringify({ ok: true, rev, board, serverTime: Date.now() }); }
 function broadcast() {
   const msg = `data: ${payload()}\n\n`;
@@ -82,8 +93,14 @@ const server = http.createServer((req, res) => {
         const body = JSON.parse(raw);
         if (body.action === 'read_view') {
           if (typeof body.token !== 'string' || body.token !== viewToken) return json(403, {ok:false,error:'forbidden'});
-          if (body.after === rev) return json(200, {ok:true,rev,unchanged:true});
-          return json(200, {ok:true,rev,board,serverTime:Date.now()});
+          if (body.after === rev) return json(200, {ok:true,rev,unchanged:true,...displayState(body.displayAfter)});
+          return json(200, {ok:true,rev,board,serverTime:Date.now(),...displayState(body.displayAfter)});
+        }
+        if(body.action==='show_history'){
+          if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+          if(typeof body.id!=='string'||!/^[a-f0-9]{64}$/.test(body.id))return json(400,{ok:false,error:'invalid history id'});
+          broadcastDisplay(body.id);
+          return json(200,{ok:true,id:body.id,cursor:displayCursor});
         }
         // The same authenticated viewer already has write_view permission in GAS.
         // Accept it here explicitly so history selection need not pass via GAS.
@@ -121,3 +138,4 @@ const server = http.createServer((req, res) => {
   json(404, { ok: false, error: 'not found' });
 });
 server.listen(PORT, '127.0.0.1', () => console.log(`whiteboard-server on 127.0.0.1:${PORT}`));
+
