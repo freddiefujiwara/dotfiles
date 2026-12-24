@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """whiteboard-server.mjs: orientation (landscape/portrait) must survive POST/GET."""
 import json
+import hashlib
+import http.server
+import threading
 import os
 import pathlib
 import socket
@@ -46,9 +49,48 @@ def main():
     cfg.mkdir(parents=True)
     (cfg / "write-key").write_text(KEY)
     (cfg / "view-token").write_text(VIEW)
+    # Isolated fake GAS archive: no real board, account, or network.
+    archive, deleted, gas_calls = {}, set(), []
+    flags = {"fail_delete": False, "bad_snapshot": False}
+    entered, release = threading.Event(), threading.Event()
+    def digest(scene):
+        return hashlib.sha256(json.dumps(scene,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+    def remember(scene, rev, inserted=False):
+        ident = digest(scene)
+        archive[ident] = {"id":ident,"rev":str(rev),"board":scene,**({"inserted":True} if inserted else {})}
+        return ident
+    class Archive(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*args): pass
+        def do_POST(self):
+            body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body["token"]==VIEW
+            action=body["action"]; ident=body.get("id")
+            gas_calls.append(action)
+            if action=="history_list":
+                if flags.get("pause"):
+                    entered.set()
+                    assert release.wait(4)
+                result={"ok":True,"entries":[{k:v for k,v in x.items() if k!="board"} for x in archive.values()],
+                        "deletedIds":[x for x in body["knownIds"] if x in deleted]}
+            elif action=="history_get":
+                result={"ok":True,"entry":archive[ident].copy()}
+                if flags["bad_snapshot"]: result["entry"]["board"]={"schema":1,"demo":True,"objects":[]}
+            elif action=="history_put":
+                ident=remember(body["board"],body["rev"])
+                result={"ok":True,"retained":True,"entry":{"id":ident}}
+            elif action=="history_delete":
+                if flags["fail_delete"]: result={"ok":False,"error":"busy"}
+                else:
+                    deleted.add(ident);archive.pop(ident,None);result={"ok":True,"deleted":True}
+            else: raise AssertionError(action)
+            self.send_response(200);self.send_header("Content-Type","application/json");self.end_headers()
+            self.wfile.write(json.dumps(result).encode())
+    gas=http.server.ThreadingHTTPServer(("127.0.0.1",0),Archive)
+    threading.Thread(target=gas.serve_forever,daemon=True).start()
+    env={**os.environ,"HOME":home,"WHITEBOARD_HISTORY_ENDPOINT":f"http://127.0.0.1:{gas.server_port}/"}
     proc = subprocess.Popen(
         ["node", str(SERVER)],
-        env={**os.environ, "HOME": home},
+        env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     try:
@@ -158,7 +200,7 @@ def main():
         assert read_view(VIEW)[1]["rev"]==base["rev"]
         # A process restart must not make a delayed fallback publish twice.
         proc.terminate();proc.wait(timeout=5)
-        proc=subprocess.Popen(["node",str(SERVER)],env={**os.environ,"HOME":home},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        proc=subprocess.Popen(["node",str(SERVER)],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         for _ in range(50):
             time.sleep(.1)
             with socket.socket() as sock:
@@ -197,10 +239,66 @@ def main():
         assert after["unchanged"] and [x["id"] for x in after["inserts"]]==[ins["id"],ins2["id"]]
         assert "inserts" not in request({"action":"read_view","token":VIEW,"after":live_before["rev"],"insertAfter":int(ins2["rev"])})[1]
         assert request({"action":"read_view","token":VIEW})[1]["rev"]==live_before["rev"]
+        # One authenticated API call must delete a history ID and leave
+        # unrelated boards/revisions unchanged. Queued slides are not the previous figure.
+        current=request({"action":"read_view","token":VIEW})[1]
+        current_id=digest(current["board"])
+        old_id=remember(legacy,int(current["rev"])-2)
+        remember(current["board"],current["rev"])
+        future={"schema":1,"demo":True,"objects":[]}
+        future_id=remember(future,int(current["rev"])+10000,True)
+        delete=lambda ident,**kw:request({"action":"delete_history","key":KEY,"id":ident,**kw})
+        calls=len(gas_calls)
+        assert delete(old_id,key="wrong")[0]==403
+        assert delete("bad")[0]==400
+        assert delete(old_id,expectedRev="1")[0]==409
+        assert len(gas_calls)==calls
+        assert delete("f"*64)[0]==404
+        status,result=delete(future_id,key="",token=VIEW)
+        assert status==200 and result["deleted"] and not result["replaced"]
+        assert future_id in deleted and request({"action":"read_view","token":VIEW})[1]["rev"]==current["rev"]
+        assert delete(future_id)[1]["duplicate"]
+
+        # Corrupt replacement and stale revision cannot modify the current board.
+        flags["bad_snapshot"]=True
+        assert delete(current_id)[0]==502
+        assert get_board()==current["board"] and current_id not in deleted
+        flags["bad_snapshot"]=False
+        # Archive failure after replacing is observable; repeat same ID safely.
+        flags["fail_delete"]=True
+        status,result=delete(current_id)
+        assert status==502 and result["replaced"] and current_id in archive
+        assert get_board()==legacy
+        flags["fail_delete"]=False
+        status,result=delete(current_id)
+        assert status==200 and result["deleted"] and not result["replaced"]
+        assert current_id in deleted and delete(current_id)[1]["duplicate"]
+        assert delete(old_id)[0]==409  # last remaining current board
+        # A pending insert must disappear from the server's replay queue.
+        status,queued=request({"action":"insert_history","key":KEY,"board":future})
+        assert status==200
+        assert delete(queued["id"])[1]["deleted"]
+        pending=request({"action":"read_view","token":VIEW,"insertAfter":0})[1].get("inserts",[])
+        assert queued["id"] not in [x["id"] for x in pending]
+        # Current data not yet archived is safely retained before promotion.
+        newer={"schema":1,"demo":True,"orientation":"landscape","objects":[]}
+        assert post(newer)==200
+        new_id=digest(newer)
+        flags["pause"]=True
+        results=[]
+        thread=threading.Thread(target=lambda:results.append(delete(new_id)))
+        thread.start();assert entered.wait(2)
+        assert post(future)==409
+        assert delete(old_id)[0]==409
+        assert get_board()==newer  # read remains available
+        release.set();thread.join(5)
+        assert not thread.is_alive() and results[0][0]==200
+        assert new_id in deleted and get_board()==legacy
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+        gas.shutdown();gas.server_close()
 
 
 if __name__ == "__main__":
