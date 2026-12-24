@@ -4,10 +4,12 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import {createHash} from 'node:crypto';
 
 const PORT = 8911;
 const DIR = path.join(os.homedir(), '.local/share/whiteboard');
 const BOARD_FILE = path.join(DIR, 'board.json');
+const POST_META = path.join(DIR, 'post-meta.json');
 const KEY_FILE = path.join(os.homedir(), '.config/whiteboard/write-key');
 const VIEW_FILE = path.join(os.homedir(), '.config/whiteboard/view-token');
 fs.mkdirSync(DIR, { recursive: true });
@@ -17,11 +19,13 @@ if (!key || key.length < 32) { console.error('write key missing/short'); process
 let viewToken=''; try { viewToken = fs.readFileSync(VIEW_FILE,'utf8').trim(); } catch {}
 if (!viewToken || viewToken.length < 32) { console.error('view token missing/short'); process.exit(1); }
 
-let board = null, rev = '0';
+let board = null, rev = '0', lastPost = null;
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 try {
   const raw = fs.readFileSync(BOARD_FILE, 'utf8');
   board = validate(JSON.parse(raw));
   rev = String(Math.floor(fs.statSync(BOARD_FILE).mtimeMs));
+  try { const meta = JSON.parse(fs.readFileSync(POST_META,'utf8')); if (meta.hash === hash(board)) { lastPost = meta; rev = String(Math.max(Number(rev),Number(meta.rev))); } } catch {}
 } catch {}
 
 function validate(s) {
@@ -83,14 +87,29 @@ const server = http.createServer((req, res) => {
         }
         // The same authenticated viewer already has write_view permission in GAS.
         // Accept it here explicitly so history selection need not pass via GAS.
-        const authorized = body.action === 'write_view'
+        const authorized = ['write_view','publish_view'].includes(body.action)
           ? typeof body.token === 'string' && body.token === viewToken
           : typeof body.key === 'string' && body.key === key;
         if (!authorized) return json(403, { ok: false, error: 'forbidden' });
         const next = validate(body.board);
-        rev = String(Math.max(Date.now(), Number(rev)+1));
-        board = next;
-        fs.writeFileSync(BOARD_FILE, JSON.stringify(board));
+        const currentTime=Date.now(), digest=hash(next);
+        if(body.action==='publish_view'){
+          if(typeof body.postId!=='string'||!/^[a-f0-9-]{36}$/i.test(body.postId)||!Number.isSafeInteger(body.submittedAt)||body.submittedAt<=0||body.submittedAt>currentTime+60000)return json(400,{ok:false,error:'invalid post'});
+          if(lastPost?.postId===body.postId){
+            if(lastPost.hash!==digest||lastPost.submittedAt!==body.submittedAt)return json(409,{ok:false,error:'post id conflict'});
+            return json(200,{ok:true,rev,duplicate:true});
+          }
+          if(body.submittedAt<=(lastPost?.submittedAt??Number(rev)))return json(200,{ok:true,rev,superseded:true});
+        }
+        const nextRev=String(Math.max(currentTime,Number(rev)+1));
+        const meta={postId:body.action==='publish_view'?body.postId:null,submittedAt:body.action==='publish_view'?body.submittedAt:currentTime,rev:nextRev,hash:digest};
+        // board.json remains the plain scene. A separate durable receipt lets
+        // retries after a lost HTTP response or restart avoid republishing.
+        fs.writeFileSync(BOARD_FILE+'.tmp',JSON.stringify(next));
+        fs.renameSync(BOARD_FILE+'.tmp',BOARD_FILE);
+        board=next;rev=nextRev;lastPost=meta;
+        try{fs.writeFileSync(POST_META+'.tmp',JSON.stringify(meta));fs.renameSync(POST_META+'.tmp',POST_META);}catch{}
+
         broadcast();
         const syncFile = process.env.WHITEBOARD_SYNC_FILE;
         if (syncFile) fs.writeFile(syncFile, JSON.stringify(board), () => {});
