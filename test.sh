@@ -12,6 +12,6 @@ bats "$script_dir/.test/"
 
 python3 "$script_dir/.test/reel-import_test.py"
 
-python3 "$script_dir/.test/whiteboard-sync_test.py"
+node --test "$script_dir/.test/whiteboard-history-queue_test.mjs"
 python3 "$script_dir/.test/whiteboard-server_test.py"
 python3 "$script_dir/.test/urlfetch-stats_test.py"
