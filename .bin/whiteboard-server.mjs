@@ -46,6 +46,9 @@ function validate(s) {
 const clients = new Set();
 // In-memory cursor only: new viewers do not replay older display commands.
 let displayCursor=Date.now(), displayCommand=null;
+// Inserted figures wait on the newer side of the live board. They never
+// replace board.json/rev; viewers archive them and walk with ▶ in order.
+let inserts=[];
 function displayState(after){
   return {displayCursor,...(displayCommand&&Number.isSafeInteger(after)&&after<displayCursor?{display:displayCommand}:{})};
 }
@@ -93,8 +96,19 @@ const server = http.createServer((req, res) => {
         const body = JSON.parse(raw);
         if (body.action === 'read_view') {
           if (typeof body.token !== 'string' || body.token !== viewToken) return json(403, {ok:false,error:'forbidden'});
-          if (body.after === rev) return json(200, {ok:true,rev,unchanged:true,...displayState(body.displayAfter)});
-          return json(200, {ok:true,rev,board,serverTime:Date.now(),...displayState(body.displayAfter)});
+          const pending=Number.isSafeInteger(body.insertAfter)?inserts.filter(x=>Number(x.rev)>body.insertAfter):[];
+          if (body.after === rev) return json(200, {ok:true,rev,unchanged:true,...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter)});
+          return json(200, {ok:true,rev,board,serverTime:Date.now(),...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter)});
+        }
+        if(body.action==='insert_history'){
+          if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+          const next=validate(body.board),digest=hash(next);
+          const insertRev=String(Math.max(Date.now(),Number(rev)+1,...inserts.map(x=>Number(x.rev)+1)));
+          const item={action:'insert_history',id:digest,rev:insertRev,board:next};
+          inserts=[...inserts.filter(x=>x.id!==digest),item].slice(-20);
+          const msg=`data: ${JSON.stringify(item)}\n\n`;
+          for(const res of clients){try{res.write(msg);}catch{}}
+          return json(200,{ok:true,inserted:true,id:digest,rev:insertRev});
         }
         if(body.action==='show_history'){
           if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
