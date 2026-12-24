@@ -76,6 +76,11 @@ const server = http.createServer((req, res) => {
     req.on('end', () => {
       try {
         const body = JSON.parse(raw);
+        if (body.action === 'read_view') {
+          if (typeof body.token !== 'string' || body.token !== viewToken) return json(403, {ok:false,error:'forbidden'});
+          if (body.after === rev) return json(200, {ok:true,rev,unchanged:true});
+          return json(200, {ok:true,rev,board,serverTime:Date.now()});
+        }
         // The same authenticated viewer already has write_view permission in GAS.
         // Accept it here explicitly so history selection need not pass via GAS.
         const authorized = body.action === 'write_view'

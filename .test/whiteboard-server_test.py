@@ -91,6 +91,16 @@ def main():
             latest = json.load(response)
         assert int(latest["rev"]) > previous
         assert "orientation" not in latest["board"]
+        def read_view(t, after=None):
+            req=urllib.request.Request("http://127.0.0.1:8911/", data=json.dumps({"action":"read_view","token":t,"after":after}).encode(),headers={"Content-Type":"text/plain"})
+            try:
+                with urllib.request.urlopen(req) as res: return res.status,json.load(res)
+            except urllib.error.HTTPError as e: return e.code,json.load(e)
+        assert read_view("wrong")[0] == 403
+        assert read_view(KEY)[0] == 403
+        status,payload=read_view(VIEW)
+        assert status == 200 and payload["board"] == latest["board"]
+        assert read_view(VIEW,payload["rev"])[1]["unchanged"] is True
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
