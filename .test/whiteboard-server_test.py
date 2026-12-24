@@ -120,6 +120,42 @@ def main():
         code,next_board=publish(legacy,id2,t2);assert code==200 and next_board["ok"]
         assert publish(board,id1,t)[1]["superseded"]
         assert "orientation" not in get_board()
+        # A display command reaches both currently connected SSE viewers.
+        def request(payload):
+            req=urllib.request.Request("http://127.0.0.1:8911/",data=json.dumps(payload).encode(),headers={"Content-Type":"text/plain"})
+            try:
+                with urllib.request.urlopen(req,timeout=2) as res:return res.status,json.load(res)
+            except urllib.error.HTTPError as e:return e.code,json.load(e)
+        def sse_data(stream):
+            line=stream.readline().decode()
+            assert line.startswith("data: "),line
+            assert stream.readline()==b"\n"
+            return json.loads(line[6:])
+        base=request({"action":"read_view","token":VIEW})[1]
+        board_file=pathlib.Path(home)/".local/share/whiteboard/board.json"
+        before=board_file.read_bytes(),board_file.stat().st_mtime_ns
+        id="a"*64
+        url="http://127.0.0.1:8911/events?t="+VIEW
+        with urllib.request.urlopen(url,timeout=2) as one, urllib.request.urlopen(url,timeout=2) as two:
+            assert sse_data(one)["rev"]==base["rev"]
+            assert sse_data(two)["rev"]==base["rev"]
+            assert request({"action":"show_history","token":"wrong","id":id})[0]==403
+            assert request({"action":"show_history","token":VIEW,"id":"bad"})[0]==400
+            code,result=request({"action":"show_history","key":KEY,"id":id})
+            assert code==200 and result["ok"]
+            for stream in (one,two):
+                assert sse_data(stream)=={"action":"show_history","id":id,"cursor":result["cursor"]}
+            after=request({"action":"read_view","token":VIEW,"after":base["rev"],"displayAfter":base["displayCursor"]})[1]
+            assert after["unchanged"] and after["display"]["id"]==id
+            assert "display" not in request({"action":"read_view","token":VIEW})[1]
+            assert "display" not in request({"action":"read_view","token":VIEW,"displayAfter":result["cursor"]})[1]
+            with urllib.request.urlopen(url,timeout=2) as fresh:
+                assert sse_data(fresh)["board"]==base["board"]
+            assert request({"action":"show_history","token":VIEW,"id":"b"*64})[0]==200
+            assert sse_data(one)["id"]=="b"*64
+            assert sse_data(two)["id"]=="b"*64
+        assert (board_file.read_bytes(),board_file.stat().st_mtime_ns)==before
+        assert read_view(VIEW)[1]["rev"]==base["rev"]
         # A process restart must not make a delayed fallback publish twice.
         proc.terminate();proc.wait(timeout=5)
         proc=subprocess.Popen(["node",str(SERVER)],env={**os.environ,"HOME":home},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
@@ -139,3 +175,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
