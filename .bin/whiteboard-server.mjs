@@ -91,6 +91,14 @@ async function gasHistory(action,params={}){
   return result;
 }
 
+async function lookupHistory(id){
+  const list=await gasHistory('history_list',{knownIds:[id]});
+  if(!Array.isArray(list.entries)||!Array.isArray(list.deletedIds)||
+     !list.entries.every(e=>validHistoryId(e.id)&&typeof e.rev==='string'&&/^\d{1,13}$/.test(e.rev)&&
+       (e.contentId===undefined||validHistoryId(e.contentId))))throw Error('invalid history');
+  return list;
+}
+
 async function deleteHistory(body,json){
   if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
   if(!validHistoryId(body.id))return json(400,{ok:false,error:'invalid history id'});
@@ -102,10 +110,7 @@ async function deleteHistory(body,json){
   try{
     if(!board)return json(409,{ok:false,error:'current board unavailable'});
     const liveId=hash(board);
-    const list=await gasHistory('history_list',{knownIds:[id]});
-    if(!Array.isArray(list.entries)||!Array.isArray(list.deletedIds)||
-       !list.entries.every(e=>validHistoryId(e.id)&&typeof e.rev==='string'&&/^\d{1,13}$/.test(e.rev)))
-      throw Error('invalid history');
+    const list=await lookupHistory(id);
     if(list.deletedIds.includes(id)&&id!==liveId){
       inserts=inserts.filter(x=>x.id!==id);
       return json(200,{ok:true,id,deleted:true,duplicate:true,replaced:false,rev});
@@ -113,13 +118,16 @@ async function deleteHistory(body,json){
     const entry=list.entries.find(e=>e.id===id);
     if(id!==liveId&&!entry&&!inserts.some(e=>e.id===id))return json(404,{ok:false,error:'history not found'});
     if(id===liveId){
+      if(entry?.contentId!==undefined)return json(409,{ok:false,error:'live and edited history share this id'});
       // The previous arrow excludes queued slides newer than the live revision.
       const previous=list.entries.filter(e=>e.id!==id&&!(e.inserted&&Number(e.rev)>Number(rev)))
         .sort((a,b)=>Number(b.rev)-Number(a.rev)||a.id.localeCompare(b.id))[0];
       if(!previous)return json(409,{ok:false,error:'no previous figure'});
       const got=await gasHistory('history_get',{id:previous.id});
       const next=validate(got.entry?.board);
-      if(got.entry?.id!==previous.id||hash(next)!==previous.id)throw Error('invalid replacement');
+      const expected=got.entry?.contentId===undefined?previous.id:got.entry.contentId;
+      if(got.entry?.id!==previous.id||!validHistoryId(expected)||hash(next)!==expected)throw Error('invalid replacement');
+      if(expected===liveId)return json(409,{ok:false,error:'replacement is same board'});
       // If no viewer archived the current figure yet, retain it until the
       // replacement and deletion are confirmed, so a retry can find the ID.
       if(!entry&&!list.deletedIds.includes(id)){
@@ -208,6 +216,12 @@ const server = http.createServer((req, res) => {
           if(body.expectedRev!==rev)return json(409,{ok:false,error:'current board changed'});
           if(!board||hash(board)!==body.id)return json(200,{ok:true,rev,replaced:false});
           if(!body.board)return json(409,{ok:false,error:'replacement required'});
+          // Older browser bundles can request a live replacement for a URL
+          // now occupied by an edited archive. Fail closed in that case.
+          let list;
+          try{list=await lookupHistory(body.id);}catch{return json(502,{ok:false,error:'history unavailable'});}
+          if(deletingHistory||body.expectedRev!==rev)return json(409,{ok:false,error:'current board changed'});
+          if(list.entries.some(e=>e.id===body.id&&e.contentId!==undefined))return json(409,{ok:false,error:'live and edited history share this id'});
         }
         const next = validate(body.board);
         const currentTime=Date.now(), digest=hash(next);

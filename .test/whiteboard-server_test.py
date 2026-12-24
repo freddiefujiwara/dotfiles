@@ -74,6 +74,7 @@ def main():
                         "deletedIds":[x for x in body["knownIds"] if x in deleted]}
             elif action=="history_get":
                 result={"ok":True,"entry":archive[ident].copy()}
+                if flags.get("wrong_snapshot_id"): result["entry"]["id"]="a"*64
                 if flags["bad_snapshot"]: result["entry"]["board"]={"schema":1,"demo":True,"objects":[]}
             elif action=="history_put":
                 ident=remember(body["board"],body["rev"])
@@ -294,6 +295,41 @@ def main():
         release.set();thread.join(5)
         assert not thread.is_alive() and results[0][0]==200
         assert new_id in deleted and get_board()==legacy
+        # A previous snapshot can retain its original URL but change content.
+        edited={**legacy,"objects":[{**OBJ[0],"text":"edited previous"}]}
+        edited_content=digest(edited)
+        assert old_id!=edited_content
+        archive[old_id]={**archive[old_id],"board":edited,"contentId":edited_content}
+        latest={**board,"objects":[{**OBJ[0],"text":"live to delete"}]}
+        assert post(latest)==200
+        live_before=read_view(VIEW)[1]
+        live_id=remember(live_before["board"],live_before["rev"])
+        for invalid in [
+            {"board":legacy},
+            {"contentId":"invalid"},
+        ]:
+            good=archive[old_id].copy()
+            archive[old_id].update(invalid)
+            assert delete(live_id)[0]==502
+            assert get_board()==latest and live_id not in deleted
+            archive[old_id]=good
+        flags["wrong_snapshot_id"]=True
+        assert delete(live_id)[0]==502 and get_board()==latest and live_id not in deleted
+        flags["wrong_snapshot_id"]=False
+        # The same URL can refer to an edited archive and the unedited live
+        # board; an ambiguous deletion must not change either.
+        live_record=archive[live_id].copy()
+        archive[live_id].update({"board":edited,"contentId":edited_content})
+        assert delete(live_id)[0]==409
+        assert request({"action":"prepare_history_delete","token":VIEW,"id":live_id,
+                        "expectedRev":live_before["rev"],"board":edited})[0]==409
+        assert get_board()==latest and live_id not in deleted and archive[live_id]["board"]==edited
+        archive[live_id]=live_record
+        status,result=delete(live_id,expectedRev=live_before["rev"])
+        assert status==200 and result["deleted"] and result["replaced"]
+        assert get_board()==edited and live_id in deleted
+        assert archive[old_id]["id"]==old_id and archive[old_id]["board"]==edited
+        assert archive[old_id]["contentId"]==edited_content and old_id not in deleted
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
