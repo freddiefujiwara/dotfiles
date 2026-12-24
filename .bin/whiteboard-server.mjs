@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// whiteboard realtime server: POST board JSON (key auth), GET latest, SSE push.
+// whiteboard realtime server: key-authenticated POST and viewer-authenticated history selection, GET latest, SSE push.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -76,9 +76,20 @@ const server = http.createServer((req, res) => {
     req.on('end', () => {
       try {
         const body = JSON.parse(raw);
-        if (typeof body.key !== 'string' || body.key !== key) return json(403, { ok: false, error: 'forbidden' });
-        board = validate(body.board);
-        rev = String(Date.now());
+        if (body.action === 'read_view') {
+          if (typeof body.token !== 'string' || body.token !== viewToken) return json(403, {ok:false,error:'forbidden'});
+          if (body.after === rev) return json(200, {ok:true,rev,unchanged:true});
+          return json(200, {ok:true,rev,board,serverTime:Date.now()});
+        }
+        // The same authenticated viewer already has write_view permission in GAS.
+        // Accept it here explicitly so history selection need not pass via GAS.
+        const authorized = body.action === 'write_view'
+          ? typeof body.token === 'string' && body.token === viewToken
+          : typeof body.key === 'string' && body.key === key;
+        if (!authorized) return json(403, { ok: false, error: 'forbidden' });
+        const next = validate(body.board);
+        rev = String(Math.max(Date.now(), Number(rev)+1));
+        board = next;
         fs.writeFileSync(BOARD_FILE, JSON.stringify(board));
         broadcast();
         const syncFile = process.env.WHITEBOARD_SYNC_FILE;

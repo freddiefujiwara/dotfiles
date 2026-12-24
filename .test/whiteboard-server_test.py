@@ -17,10 +17,10 @@ OBJ = [{"id": "bg", "type": "rect", "x": 0, "y": 0, "w": 675, "h": 1200,
         "color": "#ffffff", "text": ""}]
 
 
-def post(board):
+def post(board, **auth):
     req = urllib.request.Request(
         "http://127.0.0.1:8911/",
-        data=json.dumps({"key": KEY, "board": board}).encode(),
+        data=json.dumps({**(auth or {"key": KEY}), "board": board}).encode(),
         headers={"Content-Type": "application/json"},
     )
     try:
@@ -75,6 +75,32 @@ def main():
         legacy = {"schema": 1, "demo": True, "objects": OBJ}
         assert post(legacy) == 200
         assert "orientation" not in get_board()
+        # Browser history uses its existing viewer permission, without a write key.
+        assert post(board, action="write_view", token=VIEW) == 200
+        assert get_board()["orientation"] == "portrait"
+        assert post(legacy, action="write_view", token="wrong") == 403
+        assert post(legacy, action="write_view", token=KEY) == 403
+        assert post(legacy, token=VIEW) == 403
+        assert post(legacy, action="write_view", key=KEY) == 403
+        assert post({**board, "orientation": "diagonal"}, action="write_view", token=VIEW) == 400
+        assert get_board()["orientation"] == "portrait"
+        with urllib.request.urlopen("http://127.0.0.1:8911/?t=" + VIEW) as response:
+            previous = int(json.load(response)["rev"])
+        assert post(legacy, action="write_view", token=VIEW) == 200
+        with urllib.request.urlopen("http://127.0.0.1:8911/?t=" + VIEW) as response:
+            latest = json.load(response)
+        assert int(latest["rev"]) > previous
+        assert "orientation" not in latest["board"]
+        def read_view(t, after=None):
+            req=urllib.request.Request("http://127.0.0.1:8911/", data=json.dumps({"action":"read_view","token":t,"after":after}).encode(),headers={"Content-Type":"text/plain"})
+            try:
+                with urllib.request.urlopen(req) as res: return res.status,json.load(res)
+            except urllib.error.HTTPError as e: return e.code,json.load(e)
+        assert read_view("wrong")[0] == 403
+        assert read_view(KEY)[0] == 403
+        status,payload=read_view(VIEW)
+        assert status == 200 and payload["board"] == latest["board"]
+        assert read_view(VIEW,payload["rev"])[1]["unchanged"] is True
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
