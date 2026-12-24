@@ -101,6 +101,36 @@ def main():
         status,payload=read_view(VIEW)
         assert status == 200 and payload["board"] == latest["board"]
         assert read_view(VIEW,payload["rev"])[1]["unchanged"] is True
+        def publish(scene, ident, submitted, token=VIEW):
+            req=urllib.request.Request("http://127.0.0.1:8911/",data=json.dumps({"action":"publish_view","token":token,"postId":ident,"submittedAt":submitted,"board":scene}).encode(),headers={"Content-Type":"text/plain"})
+            try:
+                with urllib.request.urlopen(req) as res: return res.status,json.load(res)
+            except urllib.error.HTTPError as e:return e.code,json.load(e)
+        # Direct and fallback replay share the exact same ID and ordering.
+        time.sleep(.01)
+        t=int(time.time()*1000);id1="a"*36;id2="b"*36
+        assert publish(board,id1,t,"wrong")[0]==403
+        assert publish(board,"bad",t)[0]==400
+        assert publish(board,id1,t+120000)[0]==400
+        code,first=publish(board,id1,t);assert code==200 and first["ok"]
+        assert get_board()["orientation"]=="portrait"
+        code,dup=publish(board,id1,t);assert dup["duplicate"] and dup["rev"]==first["rev"]
+        assert publish(legacy,id1,t)[0]==409
+        time.sleep(.01);t2=int(time.time()*1000)
+        code,next_board=publish(legacy,id2,t2);assert code==200 and next_board["ok"]
+        assert publish(board,id1,t)[1]["superseded"]
+        assert "orientation" not in get_board()
+        # A process restart must not make a delayed fallback publish twice.
+        proc.terminate();proc.wait(timeout=5)
+        proc=subprocess.Popen(["node",str(SERVER)],env={**os.environ,"HOME":home},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        for _ in range(50):
+            time.sleep(.1)
+            with socket.socket() as sock:
+                if sock.connect_ex(("127.0.0.1",8911))==0:break
+        else:raise AssertionError("server restart failed")
+        assert publish(legacy,id2,t2)[1]["duplicate"]
+        assert publish(board,id1,t)[1]["superseded"]
+        assert "orientation" not in get_board()
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
