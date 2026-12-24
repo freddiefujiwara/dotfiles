@@ -50,6 +50,7 @@ function validate(s) {
 const clients = new Set();
 // In-memory cursor only: new viewers do not replay older display commands.
 let displayCursor=Date.now(), displayCommand=null;
+let historyCursor=Date.now(), historyCommand=null;
 // Inserted figures wait on the newer side of the live board. They never
 // replace board.json/rev; viewers archive them and walk with ▶ in order.
 let inserts=[];
@@ -60,6 +61,16 @@ function broadcastDisplay(id){
   displayCursor=Math.max(Date.now(),displayCursor+1);
   displayCommand={action:'show_history',id,cursor:displayCursor};
   const msg=`data: ${JSON.stringify(displayCommand)}\n\n`;
+  for(const res of clients){try{res.write(msg);}catch{}}
+}
+// Archive notifications are invalidations, not display commands or live revisions.
+function historyState(after){
+  return {historyCursor,...(historyCommand&&Number.isSafeInteger(after)&&after<historyCursor?{historyChanged:historyCommand}:{})};
+}
+function broadcastHistory(id){
+  historyCursor=Math.max(Date.now(),historyCursor+1);
+  historyCommand={action:'history_updated',id,cursor:historyCursor};
+  const msg=`data: ${JSON.stringify(historyCommand)}\n\n`;
   for(const res of clients){try{res.write(msg);}catch{}}
 }
 function payload() { return JSON.stringify({ ok: true, rev, board, serverTime: Date.now() }); }
@@ -82,11 +93,14 @@ function saveCurrent(next,postId=null,submittedAt=Date.now()){
   if(syncFile)fs.writeFile(syncFile,JSON.stringify(board),()=>{});
 }
 
-async function gasHistory(action,params={}){
+async function gasRequest(action,params={}){
   const resp=await fetch(HISTORY_ENDPOINT,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},
-    body:JSON.stringify({action,token:viewToken,...params}),signal:AbortSignal.timeout(6000)});
+    body:JSON.stringify({action,token:viewToken,...params}),signal:AbortSignal.timeout(action==='history_update'?15000:6000)});
   if(!resp.ok)throw Error('history unavailable');
-  const result=await resp.json();
+  return resp.json();
+}
+async function gasHistory(action,params={}){
+  const result=await gasRequest(action,params);
   if(!result.ok)throw Error('history unavailable');
   return result;
 }
@@ -99,6 +113,23 @@ async function lookupHistory(id){
   return list;
 }
 
+// Only the existing viewer token may edit. Preserve GAS's compare-and-swap
+// result and announce the change only after durable archive confirmation.
+async function updateHistory(body,json){
+  if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+  if(!validHistoryId(body.id)||!validHistoryId(body.expectedContentId))
+    return json(400,{ok:false,error:'invalid history update'});
+  const next=validate(body.board);
+  try{
+    const result=await gasRequest('history_update',{id:body.id,expectedContentId:body.expectedContentId,board:next});
+    if(result?.ok===false)return json(200,{ok:false,error:result.error});
+    const entry=result?.entry;
+    if(result?.ok!==true||entry?.id!==body.id||(entry.contentId??entry.id)!==hash(next))
+      throw Error('history update unconfirmed');
+    broadcastHistory(body.id);
+    return json(200,{ok:true,entry});
+  }catch{return json(502,{ok:false,error:'history update unconfirmed'});}
+}
 async function deleteHistory(body,json){
   if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
   if(!validHistoryId(body.id))return json(400,{ok:false,error:'invalid history id'});
@@ -182,13 +213,14 @@ const server = http.createServer((req, res) => {
         if (body.action === 'read_view') {
           if (typeof body.token !== 'string' || body.token !== viewToken) return json(403, {ok:false,error:'forbidden'});
           const pending=Number.isSafeInteger(body.insertAfter)?inserts.filter(x=>Number(x.rev)>body.insertAfter):[];
-          if (body.after === rev) return json(200, {ok:true,rev,unchanged:true,...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter)});
-          return json(200, {ok:true,rev,board,serverTime:Date.now(),...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter)});
+          if (body.after === rev) return json(200, {ok:true,rev,unchanged:true,...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter),...historyState(body.historyAfter)});
+          return json(200, {ok:true,rev,board,serverTime:Date.now(),...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter),...historyState(body.historyAfter)});
         }
         if(body.action==='delete_history')return await deleteHistory(body,json);
         // Serialize all live mutations against an in-flight archive deletion.
         // Reads and display-only commands may continue.
         if(deletingHistory&&body.action!=='show_history')return json(409,{ok:false,error:'history deletion in progress'});
+        if(body.action==='history_update')return await updateHistory(body,json);
         if(body.action==='insert_history'){
           if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
           const next=validate(body.board),digest=hash(next);
