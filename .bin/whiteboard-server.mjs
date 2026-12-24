@@ -12,6 +12,10 @@ const BOARD_FILE = path.join(DIR, 'board.json');
 const POST_META = path.join(DIR, 'post-meta.json');
 const KEY_FILE = path.join(os.homedir(), '.config/whiteboard/write-key');
 const VIEW_FILE = path.join(os.homedir(), '.config/whiteboard/view-token');
+// Same deployment as whiteboard-sync.py. Trusted server configuration only;
+// callers cannot supply an endpoint or cause credentials to go elsewhere.
+const HISTORY_ENDPOINT = process.env.WHITEBOARD_HISTORY_ENDPOINT ||
+  'https://script.google.com/macros/s/AKfycbwCfHakfs0G9-pJYF3VgmSp_TQji7XrNGiodsup08bmBDPr9fdKA39X5M4MAI3BHR1t/exec';
 fs.mkdirSync(DIR, { recursive: true });
 let key = '';
 try { key = fs.readFileSync(KEY_FILE, 'utf8').trim(); } catch {}
@@ -63,6 +67,79 @@ function broadcast() {
   const msg = `data: ${payload()}\n\n`;
   for (const res of clients) { try { res.write(msg); } catch {} }
 }
+let deletingHistory=false;
+const validHistoryId=id=>typeof id==='string'&&/^[a-f0-9]{64}$/.test(id);
+
+function saveCurrent(next,postId=null,submittedAt=Date.now()){
+  const nextRev=String(Math.max(Date.now(),Number(rev)+1));
+  const meta={postId,submittedAt,rev:nextRev,hash:hash(next)};
+  fs.writeFileSync(BOARD_FILE+'.tmp',JSON.stringify(next));
+  fs.renameSync(BOARD_FILE+'.tmp',BOARD_FILE);
+  board=next;rev=nextRev;lastPost=meta;
+  try{fs.writeFileSync(POST_META+'.tmp',JSON.stringify(meta));fs.renameSync(POST_META+'.tmp',POST_META);}catch{}
+  broadcast();
+  const syncFile=process.env.WHITEBOARD_SYNC_FILE;
+  if(syncFile)fs.writeFile(syncFile,JSON.stringify(board),()=>{});
+}
+
+async function gasHistory(action,params={}){
+  const resp=await fetch(HISTORY_ENDPOINT,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},
+    body:JSON.stringify({action,token:viewToken,...params}),signal:AbortSignal.timeout(6000)});
+  if(!resp.ok)throw Error('history unavailable');
+  const result=await resp.json();
+  if(!result.ok)throw Error('history unavailable');
+  return result;
+}
+
+async function deleteHistory(body,json){
+  if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+  if(!validHistoryId(body.id))return json(400,{ok:false,error:'invalid history id'});
+  if(deletingHistory)return json(409,{ok:false,error:'history deletion in progress'});
+  if(body.expectedRev!==undefined&&body.expectedRev!==rev)return json(409,{ok:false,error:'current board changed'});
+  deletingHistory=true;
+  const id=body.id;
+  let replaced=false;
+  try{
+    if(!board)return json(409,{ok:false,error:'current board unavailable'});
+    const liveId=hash(board);
+    const list=await gasHistory('history_list',{knownIds:[id]});
+    if(!Array.isArray(list.entries)||!Array.isArray(list.deletedIds)||
+       !list.entries.every(e=>validHistoryId(e.id)&&typeof e.rev==='string'&&/^\d{1,13}$/.test(e.rev)))
+      throw Error('invalid history');
+    if(list.deletedIds.includes(id)&&id!==liveId){
+      inserts=inserts.filter(x=>x.id!==id);
+      return json(200,{ok:true,id,deleted:true,duplicate:true,replaced:false,rev});
+    }
+    const entry=list.entries.find(e=>e.id===id);
+    if(id!==liveId&&!entry&&!inserts.some(e=>e.id===id))return json(404,{ok:false,error:'history not found'});
+    if(id===liveId){
+      // The previous arrow excludes queued slides newer than the live revision.
+      const previous=list.entries.filter(e=>e.id!==id&&!(e.inserted&&Number(e.rev)>Number(rev)))
+        .sort((a,b)=>Number(b.rev)-Number(a.rev)||a.id.localeCompare(b.id))[0];
+      if(!previous)return json(409,{ok:false,error:'no previous figure'});
+      const got=await gasHistory('history_get',{id:previous.id});
+      const next=validate(got.entry?.board);
+      if(got.entry?.id!==previous.id||hash(next)!==previous.id)throw Error('invalid replacement');
+      // If no viewer archived the current figure yet, retain it until the
+      // replacement and deletion are confirmed, so a retry can find the ID.
+      if(!entry&&!list.deletedIds.includes(id)){
+        const archived=await gasHistory('history_put',{rev,board});
+        if(archived.retained!==true||archived.entry?.id!==id)throw Error('current figure not archived');
+      }
+      // Save the replacement before tombstoning the current figure. If the
+      // archive fails, report the partial result; retrying the same ID is safe.
+      saveCurrent(next);
+      replaced=true;
+    }
+    const result=await gasHistory('history_delete',{id});
+    if(result.deleted!==true)throw Error('history deletion unconfirmed');
+    inserts=inserts.filter(x=>x.id!==id);
+    return json(200,{ok:true,id,deleted:true,replaced,rev});
+  }catch{
+    return json(502,{ok:false,id,error:'history deletion unconfirmed',replaced,rev});
+  }finally{deletingHistory=false;}
+}
+
 setInterval(() => { for (const res of clients) { try { res.write(': ping\n\n'); } catch {} } }, 25000);
 
 const server = http.createServer((req, res) => {
@@ -91,7 +168,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'POST') {
     let raw = '';
     req.on('data', c => { raw += c; if (raw.length > 220000) req.destroy(); });
-    req.on('end', () => {
+    req.on('end', async () => {
       try {
         const body = JSON.parse(raw);
         if (body.action === 'read_view') {
@@ -100,6 +177,10 @@ const server = http.createServer((req, res) => {
           if (body.after === rev) return json(200, {ok:true,rev,unchanged:true,...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter)});
           return json(200, {ok:true,rev,board,serverTime:Date.now(),...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter)});
         }
+        if(body.action==='delete_history')return await deleteHistory(body,json);
+        // Serialize all live mutations against an in-flight archive deletion.
+        // Reads and display-only commands may continue.
+        if(deletingHistory&&body.action!=='show_history')return json(409,{ok:false,error:'history deletion in progress'});
         if(body.action==='insert_history'){
           if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
           const next=validate(body.board),digest=hash(next);
@@ -139,18 +220,7 @@ const server = http.createServer((req, res) => {
           }
           if(body.submittedAt<=(lastPost?.submittedAt??Number(rev)))return json(200,{ok:true,rev,superseded:true});
         }
-        const nextRev=String(Math.max(currentTime,Number(rev)+1));
-        const meta={postId:body.action==='publish_view'?body.postId:null,submittedAt:body.action==='publish_view'?body.submittedAt:currentTime,rev:nextRev,hash:digest};
-        // board.json remains the plain scene. A separate durable receipt lets
-        // retries after a lost HTTP response or restart avoid republishing.
-        fs.writeFileSync(BOARD_FILE+'.tmp',JSON.stringify(next));
-        fs.renameSync(BOARD_FILE+'.tmp',BOARD_FILE);
-        board=next;rev=nextRev;lastPost=meta;
-        try{fs.writeFileSync(POST_META+'.tmp',JSON.stringify(meta));fs.renameSync(POST_META+'.tmp',POST_META);}catch{}
-
-        broadcast();
-        const syncFile = process.env.WHITEBOARD_SYNC_FILE;
-        if (syncFile) fs.writeFile(syncFile, JSON.stringify(board), () => {});
+        saveCurrent(next,body.action==='publish_view'?body.postId:null,body.action==='publish_view'?body.submittedAt:currentTime);
         return json(200, { ok: true, rev,...(body.action==='prepare_history_delete'?{replaced:true}:{}) });
       } catch { return json(400, { ok: false, error: 'invalid request' }); }
     });
