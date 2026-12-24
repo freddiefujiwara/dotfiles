@@ -186,6 +186,17 @@ def main():
         assert int(replaced["rev"])>int(current["rev"])
         assert request({**common,"board":board})[0]==409
 
+        # insert_history queues figures without replacing the live board.
+        live_before=request({"action":"read_view","token":VIEW})[1]
+        assert request({"action":"insert_history","token":"wrong","board":legacy})[0]==403
+        code,ins=request({"action":"insert_history","key":KEY,"board":legacy})
+        assert code==200 and ins["inserted"] and ins["id"]
+        code,ins2=request({"action":"insert_history","token":VIEW,"board":board})
+        assert code==200 and int(ins2["rev"])>int(ins["rev"])
+        after=request({"action":"read_view","token":VIEW,"after":live_before["rev"],"insertAfter":0})[1]
+        assert after["unchanged"] and [x["id"] for x in after["inserts"]]==[ins["id"],ins2["id"]]
+        assert "inserts" not in request({"action":"read_view","token":VIEW,"after":live_before["rev"],"insertAfter":int(ins2["rev"])})[1]
+        assert request({"action":"read_view","token":VIEW})[1]["rev"]==live_before["rev"]
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
