@@ -14,6 +14,8 @@ const queueFields=['inFlight','legacyOutbox','gasPending','deviceDrafts','unifie
 const identityFields=['scope','generation','owner','hostDigest','writerDirectoryDigest','proofDigest'];
 const admissionFields=[...identityFields,'phase','legacyCaptureDigest','genesisDigest','legacyRevisionBase','checkpoint'];
 const commitFields=[...identityFields,'previous','checkpoint','opId'];
+const readFields=[...identityFields,'checkpoint'];
+const fieldsFor=purpose=>purpose==='cutover-admission'?admissionFields:purpose==='checkpoint-read'?readFields:commitFields;
 const envelopeFields=['version','purpose','audience','nonce','iat','exp'];
 
 function bytes(encoded){
@@ -37,11 +39,12 @@ export function witnessKeyId(jwk){
 }
 const checkpoint=x=>exact(x,['seq','digest'])&&integer(x.seq)&&ID(x.digest);
 function validIdentity(x){return identityFields.every(k=>k==='owner'?OWNER(x[k]):ID(x[k]));}
-function validExpected(purpose,x){
+export function validExpected(purpose,x){
  if(purpose==='cutover-admission')return exact(x,admissionFields)&&validIdentity(x)&&['fenced','active'].includes(x.phase)&&ID(x.legacyCaptureDigest)&&ID(x.genesisDigest)&&
   integer(x.legacyRevisionBase)&&x.legacyRevisionBase>0&&x.legacyRevisionBase<9999999999999&&checkpoint(x.checkpoint)&&
   (x.phase==='active'||x.checkpoint.seq===0&&x.checkpoint.digest===x.genesisDigest)&&(x.checkpoint.seq!==0||x.checkpoint.digest===x.genesisDigest);
- return purpose==='commit'&&exact(x,commitFields)&&validIdentity(x)&&checkpoint(x.previous)&&checkpoint(x.checkpoint)&&OWNER(x.opId)&&
+ if(purpose==='checkpoint-read')return exact(x,readFields)&&validIdentity(x)&&checkpoint(x.checkpoint);
+ return ['commit','projection'].includes(purpose)&&exact(x,commitFields)&&validIdentity(x)&&checkpoint(x.previous)&&checkpoint(x.checkpoint)&&OWNER(x.opId)&&
   x.checkpoint.seq===x.previous.seq+1&&x.checkpoint.digest!==x.previous.digest;
 }
 function validateTime(challenge,now,payload){
@@ -59,7 +62,7 @@ export function verifyWitness({attestation,jwk,keyId,purpose,expected,challenge,
  if(!exact(header,['alg','typ','kid'])||header.alg!=='RS256'||header.typ!==type||header.kid!==keyId)throw Error('witness header refused');
  const key=createPublicKey({key:jwk,format:'jwk'}),signature=bytes(encodedSignature);
  if(signature.length!==Math.ceil(key.asymmetricKeyDetails.modulusLength/8)||!verify('RSA-SHA256',Buffer.from(encodedHeader+'.'+encodedPayload),key,signature))throw Error('witness signature refused');
- const p=jsonPart(encodedPayload),fields=purpose==='cutover-admission'?admissionFields:commitFields;
+ const p=jsonPart(encodedPayload),fields=fieldsFor(purpose);
  const admission=purpose==='cutover-admission';
  if(!exact(p,[...envelopeFields,...fields,...(admission?[...flags,'queues']:[])])||p.version!==1||p.purpose!==purpose||p.audience!==audience||
   !validateTime(challenge,now,p)||!fields.every(k=>['checkpoint','previous'].includes(k)?checkpoint(p[k])&&p[k].seq===expected[k].seq&&p[k].digest===expected[k].digest:same(p[k],expected[k]))||
@@ -94,7 +97,7 @@ export function createWitnessClient({endpoint,jwk,keyId,clientToken,mode,fetch=g
   if(!validExpected(purpose,expected))throw Error('witness expected state refused');
   const challenge=issuedChallenge??{nonce:randomBytes(32).toString('hex'),issuedAt:now()};
   const current=now();if(!exact(challenge,['nonce','issuedAt'])||!ID(challenge.nonce)||!integer(challenge.issuedAt)||!integer(current)||challenge.issuedAt>current||current-challenge.issuedAt>=maxAge)throw Error('witness challenge refused');
-  const action=purpose==='cutover-admission'?'attest_cutover':'attest_commit';
+  const action=purpose==='cutover-admission'?'attest_cutover':purpose==='checkpoint-read'?'attest_checkpoint':purpose==='projection'?'attest_projection':'attest_commit';
   const r=await fetch(url.href,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+clientToken},credentials:'omit',cache:'no-store',
    redirect:'error',signal:AbortSignal.timeout(5000),body:JSON.stringify({action,...challenge,...expected})});
   if(!r.ok)throw Error('witness transport unavailable');

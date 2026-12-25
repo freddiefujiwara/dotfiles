@@ -485,3 +485,173 @@ a VM, its genuine signed challenge and one-use consumption, a real local
 RSA signing witness, the actual distribution daemon's authenticated
 generation-bound discovery, and old mutation refusal. It never accesses
 or activates any real production system.
+
+### Independent commit visibility boundary (synthetic only)
+
+`witnessed-writer.mjs` wraps the durable writer without exposing its raw
+manifest, status, receipts or notification callback. It is explicitly
+synthetic-only (loopback witness and private temporary writer); neither
+legacy nor isolated staging service imports it. Production stays disabled.
+The independently deployed witness, its real durable ownership/high-water
+store, and the GAS production verified projection gate remain prerequisites.
+
+The existing `attest_commit` compare-and-swap contract advances the external
+checkpoint only for an exact previous checkpoint and a single new seq/digest
+and immutable opId. An exact duplicate may be signed only if it is still
+the CURRENT checkpoint with the same original operation and bound identity.
+A stale duplicate must not produce a current success proof.
+
+Add a read-only `attest_checkpoint` action (JWS purpose `checkpoint-read`).
+It takes exactly the same identity fields and fresh nonce/issuedAt plus the
+candidate `checkpoint:{seq,digest}` (no opId/previous). It must validate
+authentication, pinned owner/generation/host/directory/proof identity and
+compare the candidate with the independently persisted CURRENT high-water,
+under the same lock/transaction as commit CAS. Nothing is advanced by this
+read. A mismatch must fail; do not sign the caller-provided candidate
+blindly. All signatures use the existing canonical RS256 JWS contract.
+The read proof after CAS prevents a stale duplicate reply from opening
+visibility. Nonces are fresh and verification is exact and bounded.
+
+Order:
+1. Validate local manifest and immutable genesis by replay; reconcile its
+   head against an independently signed current checkpoint before serving.
+2. Accept at most one new local commit while the boundary is ready. Fsync
+   manifest and directory before sending the witness request. While the
+   request or a reconciliation is in flight, block reads, apply, and GAS
+   outbox delivery; no success or notification is emitted.
+3. Validate signed commit ACK and fresh signed current checkpoint; only
+   then return the operation result, emit SSE and permit reads and outbox.
+   Failed/ambiguous transport, invalid signature or mismatched proof blocks
+   all of these. Never undo an accepted commit or switch to legacy.
+4. On restart or explicit reconcile, first try to prove the local head.
+   If it does not prove current, try only the immediately preceding exact
+   checkpoint. If that is current, replay the original durable last op,
+   require commit ACK and current proof; if neither matches, stop. No
+   scanning older history, rollback, reinitialization or new mutation.
+   A local rollback behind the external high-water cannot prove either
+   candidate. Local persistence uncertainty also stops the writer until
+   reviewed restart. The existing exclusive lock is never silently stolen.
+5. Recovery exposes the verified snapshot on new reads, not a duplicate SSE
+   operation. A future real endpoint must reconnect/refresh subscribers
+   after recovery, keep the busy gate on every HTTP/SSE/read/projection route,
+   use only the wrapped writer, persist independent ownership and attest
+   host/queue/legacy stops. Existing stage behavior remains unchanged.
+
+Tests use an independent synthetic loopback RSA signer with its own CAS
+state and actual HTTP/SSE transport, including response loss before/after
+external acceptance, restart, invalid signatures, local rename ambiguity,
+external high-water ahead of local state and blocked outbox. The fixture
+is not a deployed independent durable witness, and its in-memory store is
+not evidence for production activation.
+
+**Integration checklist (next independent synthetic daemon change):**
+Inject exactly one writer facade inside unified daemon `start` only for a
+new explicit synthetic mode, retaining existing default/staging paths and
+their settings. Open it after stage claim and immutable bootstrap, with
+both the pinned genesis and the verified GAS projection anchor (including
+acknowledged sequence rollback protection); do not allow the facade's
+synthetic genesis anchor alone to replace the GAS anchor. Refuse startup
+listener before reconciliation. Both normal POST and fallback FIFO replay
+must await the same async `apply`; no direct raw writer access. All public
+GET snapshots, authenticated POST reads, history selection and initial SSE
+must check availability before accessing any data; reply unavailable/frozen
+without switching transport. Close or refresh live subscribers on uncertain
+commit and reconnect with a verified snapshot. The notification callback
+receives the verified result and matching state as its arguments (do not
+reenter a busy facade to obtain them). The receipt lookup is also gated.
+No public action may inspect an unwitnessed journal. Existing normal stage
+concurrency and exact retry behavior need dedicated regression tests.
+
+**Projection proof requirement:** GAS may lag multiple witnessed operations.
+A fresh CURRENT checkpoint signature cannot prove an old operation's
+exact acceptance, and a short-lived commit ACK may expire before delivery.
+For production, an independently administered witness must durably retain
+its exact accepted CAS rows and attest a requested original row (previous
+checkpoint, checkpoint, immutable opId and bound identity) using a fresh
+GAS-issued challenge. A separate `attest_projection` read-only purpose is
+required; it proves the row belongs to the accepted chain without advancing
+high-water and must refuse non-members or changed receipt digests. GAS must
+verify that proof with its own pinned public key, one-use nonce and exact
+projection CAS under its lock, then advance its own confirmed snapshot.
+This contract is not yet implemented or authorized in actual GAS; ordinary
+staging projection remains unchanged. In particular, successful synthetic
+commit tests cannot be interpreted as safe production GAS projection.
+
+The actual daemon now has an executable **synthetic-witnessed** fixture
+mode, gated by both `WHITEBOARD_UNIFIED_TEST=1` and
+`WHITEBOARD_UNIFIED_WITNESS_TEST=1`, distinct loopback GAS and witness
+origins, exact configured owner/generation/scope/genesis/canonical directory
+proof, and private temporary `whiteboard-unified-witness-*` directory.
+Ordinary staging cannot open that directory. Startup rejects an unchecked
+head and verifies the actual GAS anchor, including acknowledged rollback.
+The singleton facade is used by normal and fallback applies, receipt reads
+and outbox delivery. While the witness is uncertain, HTTP reads/new SSE
+subscriptions return 503, authenticated mode is frozen, and existing
+subscribers receive no unverified commit. Failed operations disconnect
+existing SSE clients; exact reconciliation permits new snapshot reads and
+recovery. Once witnessed, reads remain available during a GAS projection
+attempt; mutations remain serialized during that attempt, so no raw writer
+race is introduced. Production and legacy mode are not enabled here.
+
+New integration tests launch the actual Node daemon against independent
+loopback RSA witness and synthetic GAS projection, test real HTTP/SSE and
+fallback, then run it against pinned actual GAS doPost code in a synthetic
+VM. These fixtures do not implement independent production witness durable
+storage or the production GAS projection proof described above.
+
+### Durable independent authority and signed GAS projection (synthetic only)
+
+The new local authority is an explicitly separate private temporary
+`whiteboard-witness-authority-*` directory, an exclusive non-stealable
+lock, immutable identity/genesis/key pin and a durable accepted CAS chain.
+It listens only on a random loopback port, requires a dedicated synthetic
+Bearer credential, verifies canonical bounded requests, and never accepts
+production mode or loads actual credentials. Each accepted row contains
+exact previous/checkpoint/opId; persist the signed manifest using fsync,
+atomic rename and parent fsync BEFORE signing the operation ACK. Its manifest
+is checksum- and RSA-signature-protected, and every row is replay-validated
+on restart. An independently supplied minimum checkpoint is mandatory on
+reopen; a stale signed snapshot behind that checkpoint is rejected. A failed
+or ambiguous fsync/rename stops all signing until explicit reviewed restart.
+No silent initialization, key replacement, lock theft, or state truncation.
+
+The synthetic authority's three distinct proof types use common exact
+identity and signed fresh nonce:
+- `attest_commit`: advance exact one-step CAS, or confirm exact duplicate
+  only while it remains current. No stale commit assertion.
+- `attest_checkpoint`: read-only exact CURRENT high-water assertion.
+- `attest_projection`: read-only exact historical accepted row membership,
+  purpose `projection`; no advancement of high-water, including for a row
+  older than the current head. CAS checkpoint digest binds the canonical
+  operation/receipt; GAS independently recomputes that exact receipt.
+
+The new daemon mode `synthetic-witnessed-projection` is separate from the
+earlier synthetic witness fixture. It requires the existing test flags,
+distinct local origins, a private `whiteboard-unified-witness-projection-*`
+directory and exact pinned identity/genesis. Its remote mode must be
+`staging-synthetic-witnessed`; no fallback to ordinary staging. An authenticated read-only journal_projection_probe must first attest the exact dedicated mode, owner, generation and genesis before any local owner file or remote claim is created. Independent
+genesis proof then precedes exact GAS owner claim and bootstrap. Each projection
+uses a fresh GAS `journal_projection_challenge` for the exact durable row,
+verifies the challenge fields, obtains independent historical membership
+attestation, then sends the original row plus signed proof to GAS. Lost ACK
+retries obtain a fresh challenge for that exact row, never a new op. Normal
+staging/legacy routes remain unchanged.
+
+Three-component synthetic integration executes the actual daemon, separate
+durable RSA loopback authority, and pinned actual GAS code in a VM with mock
+private properties/Drive/lock. It verifies two independently witnessed
+commits while GAS is deliberately unavailable; historical membership for
+the first while current high-water is the second; wrong-row and malformed
+signature refusal; exact daemon and authority restart; lost GAS projection
+ACK and fresh-challenge retry; final exact confirmed seq and local acked seq,
+with no duplicate authority operation.
+
+This remains a local demonstrator. A real independent service requires
+separate administrative/storage/key failure domains, exclusive owner/host
+witnessing, trusted anti-rollback minimum/high-water retained outside the
+writer AND authority's own filesystem, monitored backup/quorum/recovery,
+rotation/revocation procedure, authenticated transport, and capacity
+planning. A signed local manifest alone cannot detect restoration of an
+older valid signed manifest; the trusted external anchor cannot be supplied
+from that same potentially rolled-back file. No actual production
+deployment, key creation, configuration, migration or activation occurs.

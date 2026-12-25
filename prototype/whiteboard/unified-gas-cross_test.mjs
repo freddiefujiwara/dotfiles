@@ -13,6 +13,7 @@ import {fileURLToPath} from 'node:url';
 import {createJournalModel,latestId} from './unified-journal.mjs';
 import {cutoverDirectoryDigest} from './cutover-rehearsal-admission.mjs';
 import {createWitnessClient,witnessKeyId} from './production-witness.mjs';
+import {openSyntheticWitnessAuthority} from './durable-witness-authority.mjs';
 
 const source=fs.readFileSync(new URL('../../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
 const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
@@ -47,7 +48,7 @@ const hash=b=>createHash('sha256').update(JSON.stringify(b)).digest('hex');
 // from a caller-specified checkout, with synthetic services and loopback HTTP.
 const gasDirectory=process.env.WHITEBOARD_GAS_ADAPTER_CHECKOUT;
 assert.ok(gasDirectory,'WHITEBOARD_GAS_ADAPTER_CHECKOUT is required');
-const expectedSources={'Code.js':'0090213a023a99e8051d4cd1c1b0c448ae50ba2040d57ec8ebf7cc75a85cffc0','UnifiedJournal.js':'4b24d476fc6e3492fc79e4d2bb7c41f2a2c83b60d54cf3a4fdf738f5a75aedb1','UnifiedAdapter.js':'5eb4d1764a1b84f1993b16bb0ca1e5b4a8ff535cec06878c3b486b05e7fc44b4','JwtLibrary.js':'80ec32b73496d51270251f8d108d970b985200747d77a055218b76a19f75d71b'};
+const expectedSources={'Code.js':'0090213a023a99e8051d4cd1c1b0c448ae50ba2040d57ec8ebf7cc75a85cffc0','UnifiedJournal.js':'4b24d476fc6e3492fc79e4d2bb7c41f2a2c83b60d54cf3a4fdf738f5a75aedb1','UnifiedAdapter.js':'b9a390be01aaaa2afeeff4ef0591821b36958cf0a17ac9d7ffa59ad2dc7583d7','JwtLibrary.js':'80ec32b73496d51270251f8d108d970b985200747d77a055218b76a19f75d71b'};
 const sources=Object.entries(expectedSources).map(([name,digest])=>{
  const bytes=fs.readFileSync(path.join(gasDirectory,name));
  assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,'unexpected GAS source; refuse to execute');
@@ -59,7 +60,7 @@ function gasFixture(options={}){
   UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
  const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
  const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
- const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState,productionChallenge].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState,productionChallenge,'UNIFIED_PROJECTION_WITNESS_BINDING','UNIFIED_PROJECTION_WITNESS_CHALLENGE'].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
  const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
   assert.match(name,/^unified-(?:journal|bootstrap-(?:index|chunk))-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
   if(fault.create)throw Error('quota');
@@ -95,6 +96,7 @@ async function mockGas(){
  const remote=createServer(async(req,res)=>{
   let raw='';for await(const buf of req)raw+=buf;
   const body=JSON.parse(raw);state.requests.push(body);
+  if(body.action==='journal_projection_challenge'&&state.projectionUnavailable)return res.writeHead(503).end('{}');
   if(body.action==='journal_project'&&state.hold)await new Promise(resolve=>state.waiters.push(resolve));
   const result=gas.context.doPost({postData:{contents:raw}});
   if(body.action==='journal_project'&&state.loseResponse){state.loseResponse=false;return res.destroy();}
@@ -108,15 +110,15 @@ async function mockGas(){
   async close(){this.release();remote.closeAllConnections();await new Promise(resolve=>remote.close(resolve));}
  };
 }
-async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={},directoryPrefix='whiteboard-unified-'}={}){
+async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={},directoryPrefix='whiteboard-unified-',configFactory}={}){
  const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),directoryPrefix));
  const gas=await mockGas();if(primed)gas.state.confirmed=structuredClone(genesis);Object.assign(gas.state,remotePatch);
  const configPath=path.join(directory,'config.json'),listenPort=await freePort();
  let proc=null,logs='';
  const url='http://127.0.0.1:'+listenPort;
- const body={mode:'synthetic-local',generation,key,viewToken,endpoint:gas.url,directory,listenPort,bootstrap:snapshot,...configPatch};
+ const body={mode:'synthetic-local',generation,key,viewToken,endpoint:gas.url,directory,listenPort,bootstrap:snapshot,...configPatch,...configFactory?.(directory)};
  const http=(payload)=>localFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(r=>r.json());
- const api=(action,extra={})=>http({action,token:viewToken,...extra});
+ const api=(action,extra={})=>http({action,token:viewToken,...(['synthetic-witnessed','synthetic-witnessed-projection'].includes(body.mode)?{generation}:{}),...extra});
  function launch({bootstrap=true,initialize=bootstrap,release=false,overrides={},extraEnv={}}={}){
   const config={...body,...overrides};if(!bootstrap)delete config.bootstrap;
   fs.writeFileSync(configPath,JSON.stringify(config),{mode:0o600});
@@ -147,10 +149,10 @@ async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={}
  t.after(async()=>{await stop();await gas.close();fs.rmSync(directory,{recursive:true,force:true});});
  return f;
 }
-async function sse(f,t){
+async function sse(f,t,gen){
  const abort=new AbortController();
  t.after(()=>abort.abort());
- const response=await localFetch(f.url+'/events?t='+viewToken,{signal:abort.signal});
+ const response=await localFetch(f.url+'/events?t='+viewToken+(gen?'&g='+gen:''),{signal:abort.signal});
  assert.equal(response.status,200);
  const reader=response.body.getReader(),decoder=new TextDecoder(),events=[];
  let buffer='';
@@ -361,4 +363,101 @@ test('actual GAS-issued one-use nonce and independent RSA witness round trip rem
  assert.deepEqual(await f.api('transport_mode'),expectedMode);assert.deepEqual(f.gas.gas.post('transport_mode',{}, {token}),expectedMode);
  assert.equal((await f.api('journal_read_view')).error,'generation mismatch');
  assert.equal((await f.api('journal_read_view',{generation})).generation,generation);
+});
+
+test('actual GAS doPost + actual witnessed daemon rejects all visibility before independent signature',async t=>{
+ const kp=generateKeyPairSync('rsa',{modulusLength:2048}),jwk=kp.publicKey.export({format:'jwk'}),kid=witnessKeyId(jwk),clientToken='synthetic-cross-witness-token-0123456789',owner=ownerId,scope=id(4020);
+ let high={seq:0,digest:genesis.digest},accepted=null,release=null,entered=false,identity;
+ const witness=createServer(async(req,res)=>{
+  let raw='';for await(const c of req)raw+=c;const {action,nonce,issuedAt,...expected}=JSON.parse(raw);
+  const refuse=()=>res.writeHead(409).end('{}');
+  if(req.headers.authorization!=='Bearer '+clientToken||!identity||!Object.keys(identity).every(k=>expected[k]===identity[k]))return refuse();
+  let purpose;
+  if(action==='attest_checkpoint'){
+   purpose='checkpoint-read';if(hash(high)!==hash(expected.checkpoint))return refuse();
+  }else if(action==='attest_commit'){
+   purpose='commit';
+   if(hash(expected.previous)!==hash(high))return refuse();
+   accepted=structuredClone(expected);high=expected.checkpoint;entered=true;await new Promise(r=>release=r);
+  }else return refuse();
+  const b64=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
+  const message=b64({alg:'RS256',typ:'whiteboard-witness+jws',kid})+'.'+b64({version:1,purpose,audience:'whiteboard-production',nonce,iat:issuedAt,exp:issuedAt+30000,...expected});
+  res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({ok:true,attestation:message+'.'+sign('sha256',Buffer.from(message),kp.privateKey).toString('base64url')}));
+ });
+ const port=await listen(witness);t.after(async()=>{release?.();witness.closeAllConnections();await new Promise(r=>witness.close(r));});
+ const f=await fixture(t,{directoryPrefix:'whiteboard-unified-witness-',envPatch:{WHITEBOARD_UNIFIED_WITNESS_TEST:'1'},configFactory:directory=>({mode:'synthetic-witnessed',transportScope:scope,witnessGenesis:genesis.digest,witnessIdentity:(identity={scope,generation,owner,hostDigest:id(31),writerDirectoryDigest:cutoverDirectoryDigest(generation,owner,directory),proofDigest:id(32)}),witness:{mode:'synthetic-witness',endpoint:'http://127.0.0.1:'+port,jwk,keyId:kid,clientToken}})});
+ f.launch();await f.ready();const g=f.gas.gas;
+ const p=publish(genesis,800,'synthetic witnessed actual GAS'),e=result(model.apply(genesis,p));
+ let returned=false;const write=f.api('journal_apply',{op:p}).then(r=>{returned=true;return r;});
+ await eventually(()=>entered,'external witness pending');assert.equal(returned,false);assert.equal(f.readDisk().head.digest,e.digest);
+ assert.equal(g.post('journal_read').confirmed.digest,genesis.digest);assert.equal(f.gas.state.requests.filter(x=>x.action==='journal_project').length,0);
+ assert.equal((await f.api('read_view')).ok,false);assert.equal((await f.api('transport_mode')).mode,'frozen');
+ release();assert.equal((await write).ok,true);
+ await eventually(()=>g.post('journal_read').confirmed.digest===e.digest,'actual GAS confirmed');
+ assert.equal(accepted.opId,p.opId);assert.equal(f.gas.state.requests.filter(x=>x.action==='journal_project').length,1);
+});
+
+test('actual daemon + actual GAS projection gate + durable independent authority: delayed historical membership, invalid proof, restarts and exact retry',async t=>{
+ const kp=generateKeyPairSync('rsa',{modulusLength:2048}),jwk=kp.publicKey.export({format:'jwk'}),kid=witnessKeyId(jwk),clientToken='synthetic-durable-cross-authority-token-0123456789',owner=ownerId,scope=id(4030);
+ let identity;
+ const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'whiteboard-witness-authority-')),authorities=[];
+ const f=await fixture(t,{directoryPrefix:'whiteboard-unified-witness-projection-',envPatch:{WHITEBOARD_UNIFIED_WITNESS_TEST:'1'},configFactory:dir=>({mode:'synthetic-witnessed-projection',transportScope:scope,witnessGenesis:genesis.digest,witnessIdentity:(identity={scope,generation,owner,hostDigest:id(41),writerDirectoryDigest:cutoverDirectoryDigest(generation,owner,dir),proofDigest:id(42)})})});
+ async function authority(anchor,initialize){const a=await openSyntheticWitnessAuthority({mode:'synthetic-witness-authority',directory,identity,genesis:{seq:0,digest:genesis.digest},anchor,initialize,privateKey:kp.privateKey,keyId:kid,clientToken});authorities.push(a);return a;}
+ const zero={seq:0,digest:genesis.digest};let a=await authority(zero,true);
+ t.after(async()=>{for(const a of authorities.reverse())await a.close();fs.rmSync(directory,{recursive:true,force:true});});
+ const witnessConfig=()=>({mode:'synthetic-witness',endpoint:a.endpoint,jwk,keyId:kid,clientToken});
+ const g=f.gas.gas;
+ Object.assign(g.values,{UNIFIED_PROJECTION_WITNESS_TEST:'true',UNIFIED_PROJECTION_WITNESS_IDENTITY:JSON.stringify(identity),UNIFIED_PROJECTION_WITNESS_JWK:JSON.stringify(jwk),UNIFIED_PROJECTION_WITNESS_GENESIS:genesis.digest,TRANSPORT_SCOPE:scope});
+ f.gas.state.projectionUnavailable=true;
+ f.launch({overrides:{witness:witnessConfig()}});await f.ready();
+ assert.equal(g.post('journal_read').mode,'staging-synthetic-witnessed');
+ const p1=publish(genesis,900,'first delayed projection'),e1=result(model.apply(genesis,p1)),p2=publish(e1,901,'second before GAS'),e2=result(model.apply(e1,p2));
+ assert.equal((await f.api('journal_apply',{op:p1})).ok,true);
+ await eventually(async()=> (await f.api('journal_apply',{op:p2})).ok,'second independent commit while GAS offline');
+ assert.equal(a.status().checkpoint.digest,e2.digest);assert.equal(a.status().rows,2);
+ assert.equal(g.post('journal_read').confirmed.digest,genesis.digest);
+ assert.equal((await f.api('read_view')).digest,e2.digest);
+ const rows=f.readDisk().journal,first=rows[0],second=rows[1];
+ const args={op:first.op,receipt:first.receipt,digest:first.digest};
+ assert.equal(g.post('journal_project',args).ok,false);
+ const challenge=g.post('journal_projection_challenge',args);assert.equal(challenge.ok,true);
+ const client=createWitnessClient(witnessConfig()),issued={nonce:challenge.nonce,issuedAt:challenge.issuedAt};
+ const expected=r=>({...identity,previous:{seq:r.op.expectedSeq,digest:r.op.expectedDigest},checkpoint:{seq:r.receipt.seq,digest:r.digest},opId:r.op.opId});
+ const wrong=await client('projection',expected(second),issued);
+ assert.equal(g.post('journal_project',{...args,attestation:wrong.attestation}).ok,false);
+ const correct=await client('projection',expected(first),issued);
+ assert.equal(g.post('journal_project',{...args,attestation:correct.attestation+'.'}).ok,false);
+ await assert.rejects(client('projection',{...expected(first),opId:opId(999)},issued));
+ assert.equal(g.post('journal_read').confirmed.digest,genesis.digest);
+ // Restart both services, keeping the same exact durable authority anchor.
+ // First GAS projection response is deliberately lost after the actual
+ // GAS pointer advances; its fresh challenge exact retry may not duplicate.
+ const high=a.status().checkpoint;await f.stop();await a.close();a=await authority(high,false);
+ f.gas.state.projectionUnavailable=false;f.gas.state.loseResponse=true;
+ f.launch({bootstrap:false,overrides:{witness:witnessConfig()}});await f.ready();
+ await eventually(()=>g.post('journal_read').confirmed.digest===e2.digest,'both historical GAS projections',15000);
+ await eventually(()=>f.readDisk().ackedSeq===2,'exact local ACK recovery',10000);
+ assert.equal(a.status().rows,2);assert.equal(g.post('journal_read').confirmed.state.seq,2);
+ const delivered=f.gas.state.requests.filter(x=>x.action==='journal_project');
+ assert.ok(delivered.length>=3);assert.equal(delivered.every(x=>typeof x.attestation==='string'),true);
+ assert.equal(delivered.filter(x=>x.op.opId===p1.opId).length,2);
+ assert.equal(delivered.filter(x=>x.op.opId===p2.opId).length,1);
+ assert.equal((await f.api('journal_apply',{op:p1})).duplicate,true);
+ assert.equal(a.status().rows,2);assert.equal((await f.api('read_view')).digest,e2.digest);
+});
+
+test('projection daemon rejects ordinary synthetic GAS endpoint before local or remote claim',async t=>{
+ const kp=generateKeyPairSync('rsa',{modulusLength:2048}),jwk=kp.publicKey.export({format:'jwk'}),kid=witnessKeyId(jwk),clientToken='synthetic-wrong-endpoint-check-0123456789',owner=ownerId,scope=id(4040);
+ let identity;
+ const f=await fixture(t,{directoryPrefix:'whiteboard-unified-witness-projection-',envPatch:{WHITEBOARD_UNIFIED_WITNESS_TEST:'1'},configFactory:dir=>({mode:'synthetic-witnessed-projection',transportScope:scope,witnessGenesis:genesis.digest,witnessIdentity:(identity={scope,generation,owner,hostDigest:id(51),writerDirectoryDigest:cutoverDirectoryDigest(generation,owner,dir),proofDigest:id(52)})})});
+ const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'whiteboard-witness-authority-')),zero={seq:0,digest:genesis.digest};
+ const a=await openSyntheticWitnessAuthority({mode:'synthetic-witness-authority',directory,identity,genesis:zero,anchor:zero,initialize:true,privateKey:kp.privateKey,keyId:kid,clientToken});
+ t.after(async()=>{await a.close();fs.rmSync(directory,{recursive:true,force:true});});
+ const before=structuredClone(f.gas.gas.values);
+ const proc=f.launch({overrides:{witness:{mode:'synthetic-witness',endpoint:a.endpoint,jwk,keyId:kid,clientToken}}});await once(proc,'exit');
+ assert.notEqual(proc.exitCode,0);assert.match(f.logs(),/startup refused/);
+ assert.deepEqual(f.gas.state.requests.map(r=>r.action),['journal_projection_probe']);
+ assert.deepEqual(f.gas.gas.values,before);assert.equal(f.gas.gas.calls.allocated,0);
+ assert.equal(fs.existsSync(path.join(f.directory,'owner.json')),false);assert.equal(fs.existsSync(path.join(f.directory,'manifest.json')),false);
+ assert.equal(a.status().rows,0);
 });
