@@ -164,3 +164,74 @@ network or real keys are used.
 ```sh
 WHITEBOARD_GAS_ADAPTER_CHECKOUT=/path/to/whiteboard-gas node --test prototype/whiteboard/unified-gas-cross_test.mjs
 ```
+
+## Production preparation: synthetic dry-run, not activation
+
+`whiteboard-cutover-dry-run.mjs` makes the existing pure migration converter
+practical to rehearse. It is not an exporter or a cutover command. It accepts
+only an explicitly supplied private regular JSON file owned by the current
+user, absolute non-symlink path, `mode: "synthetic-dry-run"`. It reads that
+file only, writes no files, opens no network connection, takes no lock, reads
+no credentials, and cannot start any server. The report contains record
+IDs/content IDs/order and digests, not board contents or tombstone markers.
+Use synthetic data only. Production remains refused by the daemon.
+
+- `--preview /absolute/private-synthetic-preview.json`: exact fields
+  `mode, snapshot`. The snapshot is the existing migration helper input:
+  complete legacy raw board/revision, exact newest-first archive records
+  with full canonical edited contents, all tombstone markers, empty pending
+  history outbox, proposed generation, explicit `confirmTail` (including
+  null), optional `admitRaw:true` only when appropriate.
+- `--verify /absolute/private-synthetic-proof.json`: exact fields
+  `mode, snapshot, repeatedSnapshot, target, fence, anchor, externalCheckpoint, distributorCheckpoint`. Both independently
+  supplied complete captures must produce the same exact capture digest and
+  canonical genesis. No re-ranking, eviction or tombstone revival is allowed.
+- `target`: `generation, owner, scriptId, deploymentId, legacyDirectory,
+  directory, legacyStorageIds, folderId, legacyKeyFingerprints,
+  journalKeyFingerprint, configMode, directoryMode`. These are synthetic
+  declarations, not actual secrets. The owner is a UUID, IDs and fingerprints
+  are exact, the unified directory is separate (no nesting in either
+  direction), config mode is "0600", directory mode is "0700", and the
+  journal folder and key fingerprint must differ from every legacy one.
+- `fence`: `phase:"fenced", generation, owner, scriptId, deploymentId,
+  claimedOwner:<same owner>, legacyIngressClosed:true, legacyWriterStopped:true, mutationFenceInstalled:true, legacyInFlight:0,
+  legacyHistoryOutbox:0, legacyFallbackPending:0, legacyClientDrafts:0, unifiedPending:0`.
+  Any different generation/owner/endpoint, open ingress, running old writer
+  or unsettled action fails closed.
+- `anchor`: `generation, owner, scriptId, deploymentId, captureDigest,
+  seq:0, digest`; both digests must match the computed full legacy capture
+  and canonical genesis. Obtain them in a separate preview rehearsal.
+  Both independent checkpoint objects must each match
+  `{generation,owner,seq:0,digest}`. This does not prove a live external checkpoint.
+  The report also derives an immutable compatibility revision base from
+  the maximum legacy raw revision and record order (at least 1). It refuses
+  if the next monotonic compatibility revision would exceed 13 digits.
+
+All successful synthetic reports still say `activationAllowed:false`.
+These values are rehearsal evidence, not proof that a real writer is stopped,
+that a real property or file is private, that the remote claim is exclusive,
+or that an external high-water checkpoint is authentic.
+
+The report computes the concrete initial GAS manifest character count and
+local checksummed manifest UTF-8 byte count, plus the serialized
+`journal_init` request character count using a representative 64-character
+key (never a real key). It identifies snapshots above the 220,000-character
+GAS request ceiling; those need a separately reviewed owner-private Drive
+bootstrap file with exact digest/seal, or a bounded chunk-and-seal protocol.
+A bootstrap above GAS's 8 MiB character ceiling or the local 32 MiB byte
+ceiling is refused by verification, not silently trimmed. Initial capacity
+is not long-term capacity: receipts, tombstones and immutable GAS revisions
+grow until an explicitly reviewed retention/checkpoint policy exists.
+
+Future real cutover needs separately authorized, independently verified
+production proof: legacy ingress closed and old daemon drained/stopped,
+all old GAS writers rechecked under ScriptLock (including any previously
+deployed endpoint), no pending old actions or unreported device drafts,
+exact full capture twice, exclusive generation-scoped remote owner claim
+and external high-water anchor, private distinct storage/keys verified from
+actual authorized resources, verified bootstrap transport, compatibility
+readers/authentication/producer migration, and explicit operator approval.
+Never convert this synthetic result into a production config or bypass the
+runtime stage fence; a future production-admission implementation needs
+its own test and review. This rehearsal does not alter the legacy service
+or the existing staging runtime.
