@@ -38,13 +38,14 @@ function loadConfig(file){
  const real=fs.realpathSync(file),stat=fs.statSync(real);
  if(real!==path.resolve(file)||!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077)!==0)throw Error('private configuration file required');
  const c=JSON.parse(fs.readFileSync(real,'utf8'));
- if(!exact(c,[...required,...(Object.hasOwn(c,'bootstrap')?['bootstrap']:[])])||
+ if(!exact(c,[...required,...['bootstrap','remoteTimeoutMs'].filter(k=>Object.hasOwn(c,k))])||
     !idOK(c.generation)||!privateSecret(c.key)||!privateSecret(c.viewToken)||c.key===c.viewToken||
     !integer(c.listenPort)||c.listenPort>65535||typeof c.directory!=='string')throw Error('invalid unified configuration');
  const url=new URL(c.endpoint);
  const local=c.mode==='synthetic-local'&&process.env.WHITEBOARD_UNIFIED_TEST==='1'&&url.protocol==='http:'&&url.hostname==='127.0.0.1';
  const stage=c.mode==='staging-isolated'&&url.protocol==='https:'&&url.hostname==='script.google.com'&&/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url.pathname)&&c.listenPort>=1024;
  if((!local&&!stage)||url.username||url.password||url.search||url.hash)throw Error('staging fence required');
+ if(Object.hasOwn(c,'remoteTimeoutMs')&&(!stage||!integer(c.remoteTimeoutMs)||c.remoteTimeoutMs<15000||c.remoteTimeoutMs>90000))throw Error('invalid staging remote timeout');
  const dir=fs.realpathSync(c.directory),ds=fs.statSync(dir);
  if(dir!==c.directory||!path.basename(dir).startsWith('whiteboard-unified-')||!ds.isDirectory()||ds.uid!==process.getuid()||(ds.mode&0o077)!==0)throw Error('private unified directory required');
  if(c.bootstrap!==undefined&&(!model.initialize(c.bootstrap).ok||c.bootstrap.generation!==c.generation))throw Error('invalid bootstrap snapshot');
@@ -53,7 +54,7 @@ function loadConfig(file){
 class RemoteError extends Error{constructor(reason){super(reason);this.reason=reason;}}
 function createRemote(c){
  return async(action,params={})=>{
-  const signal=AbortSignal.timeout(15000);
+  const signal=AbortSignal.timeout(c.remoteTimeoutMs??15000);
   let r=await fetch(c.endpoint,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify({action,generation:c.generation,key:c.key,...params}),signal,redirect:'manual'});
   // Apps Script ContentService normally redirects to a read-once result URL.
   // Never forward the POST body or credential to a redirected endpoint.
