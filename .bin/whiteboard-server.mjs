@@ -124,6 +124,10 @@ const queue=createHistoryQueue({
  notify:broadcastHistory,hash
 });
 const editCache=new Map();
+function cacheEditableHistory(id,entry){
+ if(entry?.id!==id||!validHistoryId(entry.contentId??id)||hash(validate(entry.board))!==(entry.contentId??id))throw Error('invalid history');
+ editCache.set(id,{entry,expires:Date.now()+60000});
+}
 async function readHistory(body,json){
  if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
  if(body.action==='history_list'){
@@ -140,10 +144,40 @@ async function readHistory(body,json){
  if(pending)return json(200,{ok:true,entry:pending,editable:true,pending:true});
  const result=await gasRequest('history_get',{id:body.id,...(body.edit===true?{edit:true}:{})});
  if(result.ok&&body.edit===true&&result.editable===true){
-  if(result.entry?.id!==body.id||hash(validate(result.entry.board))!==(result.entry.contentId??body.id))throw Error('invalid history');
-  editCache.set(body.id,{entry:result.entry,expires:Date.now()+60000});
+  cacheEditableHistory(body.id,result.entry);
  }
  return json(200,result);
+}
+// Admit only the actual, still-current live baseline to the shared archive.
+// GAS owns the atomic capacity/tombstone check. A distinct GAS action is
+// essential: an older GAS deployment must reject, not silently prune history.
+async function prepareHistoryEdit(body,json){
+ if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+ if(!validHistoryId(body.id)||body.expectedContentId!==body.id)
+  return json(400,{ok:false,error:'invalid history update'});
+ const {id}=body,original=board,originalRev=rev;
+ const currentError=()=>board!==original||rev!==originalRev?'current board changed':deletingHistory?'busy':null;
+ if(!original||hash(original)!==id)return json(200,{ok:false,error:'current board changed'});
+ if(deletingHistory)return json(200,{ok:false,error:'busy'});
+ try{
+  const admission=await gasRequest('history_prepare_edit',{id,expectedContentId:id,rev:originalRev,board:original});
+  const changed=currentError();
+  if(changed)return json(200,{ok:false,error:changed});
+  if(admission.ok===false)return json(200,admission);
+  if(admission.ok!==true||admission.retained!==true||admission.entry?.id!==id||
+     typeof admission.entry.rev!=='string'||!/^\d{1,13}$/.test(admission.entry.rev)||
+     !validHistoryId(admission.entry.contentId??id))throw Error('invalid history admission');
+  // Do not overwrite a concurrent edit of the newly admitted archive.
+  const result=await gasRequest('history_get',{id,edit:true});
+  const stale=currentError();
+  if(stale)return json(200,{ok:false,error:stale});
+  if(!result.ok)return json(200,result);
+  if(result.editable!==true)return json(200,{ok:false,error:'history update disabled'});
+  const pending=queue.pending(id);
+  if(pending)return json(200,{ok:true,entry:pending,editable:true,pending:true});
+  cacheEditableHistory(id,result.entry);
+  return json(200,result);
+ }catch{return json(502,{ok:false,error:'history preparation unconfirmed'});}
 }
 async function updateHistory(body,json){
  if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
@@ -258,6 +292,7 @@ const server = http.createServer((req, res) => {
         }
         if(['history_get','history_list'].includes(body.action))return await readHistory(body,json);
         if(body.action==='delete_history')return await deleteHistory(body,json);
+        if(body.action==='history_prepare_edit')return await prepareHistoryEdit(body,json);
         // Serialize all live mutations against an in-flight archive deletion.
         // Reads and display-only commands may continue.
         if(deletingHistory&&body.action!=='show_history')return json(409,{ok:false,error:'history deletion in progress'});
