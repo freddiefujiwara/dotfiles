@@ -10,6 +10,7 @@ import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journ
 import {openStageWriter} from '../prototype/whiteboard/durable-writer.mjs';
 import {planBootstrap,importBootstrap} from '../prototype/whiteboard/chunked-bootstrap.mjs';
 import {validCutoverProofConfig,verifyCutoverRehearsal,cutoverDirectoryDigest} from '../prototype/whiteboard/cutover-rehearsal-admission.mjs';
+import {transportMode,validTransportScope} from './whiteboard-transport-contract.mjs';
 
 const fail=error=>({ok:false,error});
 const idOK=id=>typeof id==='string'&&/^[a-f0-9]{64}$/.test(id);
@@ -43,9 +44,9 @@ function loadConfig(file){
  if(real!==path.resolve(file)||!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077)!==0)throw Error('private configuration file required');
  const c=JSON.parse(fs.readFileSync(real,'utf8'));
  const rehearsal=c.mode==='synthetic-cutover-rehearsal';
- if(!exact(c,[...required,...['bootstrap','remoteTimeoutMs'].filter(k=>Object.hasOwn(c,k)),...(rehearsal?['cutoverProof']:[])])||
+ if(!exact(c,[...required,...['bootstrap','remoteTimeoutMs','transportScope'].filter(k=>Object.hasOwn(c,k)),...(rehearsal?['cutoverProof']:[])])||
     !idOK(c.generation)||!privateSecret(c.key)||!privateSecret(c.viewToken)||c.key===c.viewToken||
-    !integer(c.listenPort)||c.listenPort>65535||typeof c.directory!=='string')throw Error('invalid unified configuration');
+    !integer(c.listenPort)||c.listenPort>65535||typeof c.directory!=='string'||Object.hasOwn(c,'transportScope')&&!validTransportScope(c.transportScope))throw Error('invalid unified configuration');
  const url=new URL(c.endpoint);
  const loopback=process.env.WHITEBOARD_UNIFIED_TEST==='1'&&url.protocol==='http:'&&url.hostname==='127.0.0.1';
  const local=c.mode==='synthetic-local'&&loopback;
@@ -146,7 +147,8 @@ async function start(c,initialize,release){
   initial=result.envelope;
  }
  const anchor={generation:c.generation,seq:remote.confirmed.state.seq,digest:remote.confirmed.digest};
- const clients=new Set();
+ const clients=new Set(),strictTransport=Object.hasOwn(c,'transportScope');
+ const tagged=event=>strictTransport?{...event,generation:c.generation}:event;
  let blocked=remote.blocked?'pending conflict':null,recovering=remote.pending.length>0,syncing=false,closed=false;
  let displayCursor=Date.now(),display=null,historyChanged=null;
  const writer=openStageWriter({directory:c.directory,model,initial,anchor,expectedGenesisDigest:proof?.genesisDigest,notify:result=>broadcastCommit(result)});
@@ -186,7 +188,7 @@ async function start(c,initialize,release){
  function send(event){const msg='data: '+JSON.stringify(event)+'\n\n';for(const client of clients){try{client.write(msg);}catch{}}}
  function broadcastCommit(result){
   const s=result.envelope.state,id=result.receipt.id,record=s.records.find(r=>r.id===id);
-  historyChanged={action:'history_updated',id,cursor:s.seq,...(record?{entry:entry(record),pending:true}:{error:'not found'})};
+  historyChanged=tagged({action:'history_updated',id,cursor:s.seq,...(record?{entry:entry(record),pending:true}:{error:'not found'})});
   send({...snapshot(),action:'journal_committed',receipt:result.receipt,historyChanged});
   send(historyChanged);
  }
@@ -262,7 +264,7 @@ async function start(c,initialize,release){
    }
    case 'show_history':{
     if(!idOK(body.id)||!records.some(r=>r.id===body.id))return fail('not found');
-    displayCursor=Math.max(Date.now(),displayCursor+1);display={action:'show_history',id:body.id,cursor:displayCursor};
+    displayCursor=Math.max(Date.now(),displayCursor+1);display=tagged({action:'show_history',id:body.id,cursor:displayCursor});
     send(display);return {ok:true,...display};
    }
   }
@@ -291,6 +293,7 @@ async function start(c,initialize,release){
   if(req.method==='OPTIONS'){res.writeHead(204);res.end();return;}
   if(req.method==='GET'){
    if(url.searchParams.get('t')!==c.viewToken)return json(404,fail('not found'));
+   if(strictTransport&&url.searchParams.get('g')!==c.generation)return json(409,fail('generation mismatch'));
    if(url.pathname.endsWith('/events')){
     res.writeHead(200,{'Content-Type':'text/event-stream','Connection':'keep-alive','X-Accel-Buffering':'no'});
     res.write('data: '+JSON.stringify(snapshot())+'\n\n');clients.add(res);req.on('close',()=>clients.delete(res));return;
@@ -305,6 +308,8 @@ async function start(c,initialize,release){
    try{
     const body=JSON.parse(raw);
     if(!body||body.token!==c.viewToken)return json(403,fail('forbidden'));
+    if(body.action==='transport_mode'){const response=transportMode('unified',c.transportScope,c.generation);return json(response.ok?200:409,response);}
+    if(strictTransport&&body.generation!==c.generation)return json(409,fail('generation mismatch'));
     const result=read(body);
     if(result!==undefined)return json(200,result);
     const [status,value]=write(body);return json(status,value);
