@@ -57,8 +57,8 @@ function readProgress(r,plan,generation){
 // Explicit rerun with the same owner and snapshot resumes begin, proving each
 // previously accepted prefix chunk by exact duplicate replay. A seal response
 // alone never permits local startup: caller also independently journal_reads.
-export async function importBootstrap({plan,owner,generation,gas}){
- if(!ownerOK(owner)||plan.envelope.state.generation!==generation)throw Error('invalid bootstrap authority');
+export async function importBootstrap({plan,owner,generation,gas,remoteMode='staging-isolated'}){
+ if(!['staging-isolated','staging-cutover-rehearsal'].includes(remoteMode)||!ownerOK(owner)||plan.envelope.state.generation!==generation)throw Error('invalid bootstrap authority');
  if(plan.mode==='direct'){await gas('journal_init',{snapshot:plan.snapshot,owner});return;}
  if(plan.mode!=='chunked')throw Error('invalid bootstrap transport');
  const common={owner,expectedDigest:plan.envelope.digest};
@@ -72,7 +72,7 @@ export async function importBootstrap({plan,owner,generation,gas}){
   }
  }
  const sealed=await gas('journal_bootstrap_seal',common);
- if(sealed?.ok!==true||sealed.generation!==generation||sealed.authority!=='distributor'||sealed.mode!=='staging-isolated'||
+ if(sealed?.ok!==true||sealed.generation!==generation||sealed.authority!=='distributor'||sealed.mode!==remoteMode||
    sealed.claimed!==true||sealed.claimedOwner!==owner||sealed.pendingCount!==0||!Array.isArray(sealed.pending)||sealed.pending.length!==0||sealed.blocked!==null||
    !same(sealed.confirmed,plan.envelope))throw Error('bootstrap seal unconfirmed');
 }

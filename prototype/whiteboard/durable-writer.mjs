@@ -42,7 +42,7 @@ export function openPrototypeWriter(options){
 export function openStageWriter(options){
  return openDurableWriter(options,false);
 }
-function openDurableWriter({directory,model,initial,anchor,notify=()=>{},fault=()=>{},maxPending=100},synthetic){
+function openDurableWriter({directory,model,initial,anchor,expectedGenesisDigest,notify=()=>{},fault=()=>{},maxPending=100},synthetic){
  const parent=fs.realpathSync(os.tmpdir()),dir=fs.realpathSync(directory),stat=fs.statSync(dir);
  const named=synthetic?path.dirname(dir)===parent&&path.basename(dir).startsWith('whiteboard-writer-'):path.basename(dir).startsWith('whiteboard-unified-');
  if(directory!==dir||!named||!stat.isDirectory()||(stat.mode&0o077)!==0||stat.uid!==process.getuid()||!integer(maxPending)||maxPending===0)throw Error(synthetic?'private synthetic temporary directory required':'private unified staging directory required');
@@ -69,7 +69,7 @@ function openDurableWriter({directory,model,initial,anchor,notify=()=>{},fault=(
   data=next;
  }
  function checkAnchor(d){
-  return exact(anchor,['generation','seq','digest'])&&anchor.generation===d.head.state.generation&&integer(anchor.seq)&&anchor.seq<=d.head.state.seq&&checkpoint(d,anchor.seq)===anchor.digest;
+  return (expectedGenesisDigest===undefined||d.genesis.digest===expectedGenesisDigest)&&exact(anchor,['generation','seq','digest'])&&anchor.generation===d.head.state.generation&&integer(anchor.seq)&&anchor.seq<=d.head.state.seq&&checkpoint(d,anchor.seq)===anchor.digest;
  }
  try{
   if(fs.existsSync(file)){

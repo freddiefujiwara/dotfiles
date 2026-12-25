@@ -249,3 +249,12 @@ test('a durable manifest cannot carry an independently persisted latest field ev
  statePacket.digest=hash(statePacket.data);fs.writeFileSync(file,JSON.stringify(statePacket));assert.throws(()=>f.make(),/invalid durable manifest/);
  fs.writeFileSync(file,JSON.stringify(original));assert.equal(f.make().status().latestId,null);
 });
+test('pinned cutover genesis is verified independently of a later valid anchor and never rewrites a wrong manifest',t=>{
+ const f=fixture(t);const next=result(f.w.apply(publish(f.w,1,'after genesis')));f.w.close();const before=f.read();
+ assert.throws(()=>f.make({anchor:anchor(next),expectedGenesisDigest:id(999)}),/rollback anchor mismatch/);assert.deepEqual(f.read(),before);
+ const reopened=f.make({anchor:anchor(next),expectedGenesisDigest:f.init.digest});assert.deepEqual(reopened.status().head,next);reopened.close();
+ const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'whiteboard-writer-'));
+ t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+ assert.throws(()=>open({directory,model,initial:f.init,anchor:anchor(f.init),expectedGenesisDigest:id(999)}),/invalid bootstrap or anchor/);
+ assert.equal(fs.existsSync(path.join(directory,'manifest.json')),false);
+});

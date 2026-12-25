@@ -289,3 +289,72 @@ No real GAS data, credential, configuration or production mode is used.
 node --test .test/whiteboard-chunked-bootstrap_test.mjs
 WHITEBOARD_GAS_ADAPTER_CHECKOUT=/path/to/whiteboard-gas node --test prototype/whiteboard/unified-gas-cross_test.mjs
 ```
+
+## Executable cutover rehearsal (synthetic loopback only)
+
+This opt-in mode tests a future production-admission contract without
+authorizing production. The default legacy service and ordinary isolated
+stage retain their existing behavior. The executable still refuses
+`mode:"production"` even if supplied a plausible proof. Rehearsal requires
+all of these, with **synthetic data only**:
+
+- Config `mode:"synthetic-cutover-rehearsal"` and both environment values
+  `WHITEBOARD_UNIFIED_TEST=1`, `WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL=1`.
+- Explicit HTTP loopback GAS VM endpoint, no userinfo/query/fragment, private
+  config and private real temporary directory whose name starts with
+  `whiteboard-unified-cutover-rehearsal-`. There is no actual production
+  network or deployment configuration. The rehearsal owns no old service.
+- `cutoverProof` config with exact fields `expectedOwner, proofDigest,
+  legacyCaptureDigest, genesisDigest, legacyRevisionBase, writerDirectoryDigest`.
+  These are independently supplied synthetic expectations, not permission.
+  The directory digest is SHA-256 of the UTF-8 JSON serialization of
+  `{generation,owner,directory}` in that field order, where directory is the
+  verified canonical absolute local path. The management proof pins it;
+  copying the same owner/config to another local directory cannot start
+  a second daemon. The same directory retains its exclusive writer lock.
+
+The management endpoint `journal_cutover_read` uses the existing private
+internal key, generation, and preclaimed exact owner; the daemon supplies no
+legacy-completion flags. Management's immutable proof and lock-protected
+phase transition are a separate operator action. Its response must be
+exactly the agreed `staging-cutover-rehearsal` mode,
+`activationAllowed:false`, expected phase/generation/owner/claimedOwner,
+all pinned digests, revision base, ten completion and isolation flags true,
+all five queue counts zero at cutover, and independently consistent
+external and distributor genesis checkpoints. The legacy tombstones,
+legacy queues, old deployment fences and device drafts each need their
+own positive evidence; unknown is not empty. The code never acquires
+or changes the rehearsal owner claim itself.
+
+1. Operator establishes the synthetic management proof and exact preclaim,
+   then moves legacy → prepared → fenced through the coordinated management
+   CAS. A legacy/prepared proof cannot initialize or serve.
+2. Run the explicit `--initialize` command while **fenced**. The exact
+   pinned genesis must match the planned snapshot (direct or chunked).
+   On verified remote seal/readback, create the local durable manifest
+   with matching genesis and anchor under its file lock. Recheck phase,
+   proof, owner and full readback, close the writer, and exit successfully
+   **without opening an HTTP/SSE listener**. No automatic activation.
+3. A normal start while fenced, including with the same local manifest,
+   must fail. The operator tests the exact prepared state, then separately
+   moves fenced → active with the trusted management CAS. Only an
+   **active** proof permits a normal restart without `--initialize`.
+   It rechecks proof and directory-bound owner, verifies the remote
+   canonical head/ack anchor and the persisted genesis under the local
+   file lock, and rechecks the proof again before opening the listener.
+4. Existing stage daemon mode must reject the distinct rehearsal
+   `journal_read`/bootstrap response even if pointed at this owner and
+   manifest. No old direct write, silent legacy fallback, or automatic
+   release/handoff is allowed. The coordinated GAS active compatibility
+   readers serve confirmed canonical data; a corrupt proof refuses rather
+   than loading an old current board.
+
+A proof supplied by a synthetic VM cannot establish actual operational
+facts, external high-water integrity, or authority. Production remains
+disabled. Actual rollout requires independent trusted evidence of every
+old writer stopped/endpoint fenced, complete real tombstones, all local
+queues/device drafts, and the verified migration snapshot. An independent
+durable high-water witness must also prevent rollback of locally accepted
+but not-yet-projected operations across filesystem/machine restoration;
+matching a GAS genesis checkpoint is not that guarantee. No production
+activation or new authority generation is permitted by rehearsal.
