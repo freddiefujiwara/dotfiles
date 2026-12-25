@@ -179,3 +179,11 @@ The optional offline reference model in
 local manifest commits, durable projection replay and rollback fencing with
 synthetic fixtures. It is not connected to the live distribution service or
 GAS. Run `node --test .test/whiteboard-durable-writer_test.mjs`.
+
+### Unified whiteboard delivery (explicit isolated staging)
+
+The separate [unified delivery daemon](prototype/whiteboard/UNIFIED-DELIVERY.md)
+implements authenticated canonical operations, local durable commits, SSE and
+asynchronous GAS projection. It does not replace the default legacy server.
+It requires an independently fenced staging GAS deployment, a private
+configuration and data directory, and an explicitly reviewed bootstrap.

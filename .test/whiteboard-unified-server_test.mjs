@@ -1,0 +1,419 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import vm from 'node:vm';
+import {createServer} from 'node:http';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createHash} from 'node:crypto';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
+import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
+
+const source=fs.readFileSync(new URL('../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
+const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
+assert.ok(start>=0&&end>start);
+const normalize=b=>JSON.parse(JSON.stringify(vm.runInNewContext(source.slice(start,end)+'\nvalidate')(b)));
+const model=createJournalModel(normalize);
+const serverFile=fileURLToPath(new URL('../.bin/whiteboard-unified-server.mjs',import.meta.url));
+const generation='a'.repeat(64),key='journal-internal-'.padEnd(48,'k'),viewToken='synthetic-view-'.padEnd(48,'v');
+const id=n=>n.toString(16).padStart(64,'0'),opId=n=>'00000000-0000-4000-8000-'+n.toString(16).padStart(12,'0');
+const board=text=>({schema:1,demo:true,objects:[{id:'title',type:'text',x:0,y:0,w:100,h:20,text}]});
+const snapshot={generation,records:[],tombstones:[],complete:true};
+const genesis=model.initialize(snapshot).envelope;
+const command=(head,type,id,n,extra)=>({generation,opId:opId(n),expectedSeq:head.state.seq,expectedDigest:head.digest,type,id,...extra});
+const publish=(head,n,text)=>command(head,'publish',id(n),n,{board:board(text),evictId:null});
+const result=r=>{assert.equal(r.ok,true,JSON.stringify(r));return r.envelope;};
+const localFetch=(url,opts={})=>fetch(url,{...opts,signal:opts.signal??AbortSignal.timeout(1500)});
+async function eventually(fn,description='condition',ms=7000){
+ const deadline=Date.now()+ms;let last;
+ while(Date.now()<deadline){
+  try{last=await fn();if(last)return last;}catch(e){last=e;}
+  await sleep(30);
+ }
+ assert.fail(description+' not satisfied: '+(last instanceof Error?last.message:JSON.stringify(last)));
+}
+async function listen(s){s.listen(0,'127.0.0.1');await once(s,'listening');return s.address().port;}
+async function freePort(){const s=createServer();const port=await listen(s);await new Promise(r=>s.close(r));return port;}
+
+// Synthetic independent GAS projection. It stores its own confirmed chain,
+// exact receipt/digest pairs (including duplicate replies), and explicit FIFO
+// fallback operations. Nothing contacts a real service.
+async function mockGas(){
+ const state={confirmed:null,claimedOwner:null,releasedClaim:null,loseReleaseResponse:false,pending:[],blocked:null,revision:0,requests:[],projects:[],acks:new Map(),
+   readPatch:null,hold:false,badAck:false,loseResponse:false,refuseProjection:false,waiters:[]};
+ const read=owner=>{
+  if(!state.confirmed)return {ok:false,error:'journal not initialized'};
+  let preview=state.confirmed,blocked=null;
+  for(const op of state.pending){const r=model.apply(preview,op);if(!r.ok){blocked={opId:op.opId,error:r.error};break;}preview=r.envelope;}
+  state.blocked=blocked;
+  return {ok:true,generation,authority:'distributor',mode:'staging-isolated',confirmed:state.confirmed,
+    latestId:latestId(state.confirmed),revision:state.revision,pending:state.pending,pendingCount:state.pending.length,blocked:state.blocked,
+    claimed:state.claimedOwner!==null,claimedOwner:state.claimedOwner===owner?owner:null,
+    preview:{records:preview.state.records,latestId:latestId(preview),expectedSeq:preview.state.seq,expectedDigest:preview.digest,provisional:state.pending.length>0},
+    ...state.readPatch};
+ };
+ const respond=(res,value)=>{if(!res.destroyed)res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(value));};
+ const remote=createServer(async(req,res)=>{
+  let raw='';for await(const buf of req)raw+=buf;
+  let body;try{body=JSON.parse(raw);}catch{return respond(res,{ok:false,error:'invalid request'});}
+  state.requests.push(body);
+  if(body.key!==key||body.generation!==generation)return respond(res,{ok:false,error:'unified forbidden'});
+  if(body.action==='journal_read')return respond(res,read(body.owner));
+  if(body.action==='journal_claim'){
+   if(typeof body.owner!=='string'||!/^([0-9a-f]{8}-){1}[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(body.owner))return respond(res,{ok:false,error:'invalid writer owner'});
+   if(state.claimedOwner!==null&&state.claimedOwner!==body.owner)return respond(res,{ok:false,error:'writer already claimed'});
+   const duplicate=state.claimedOwner===body.owner;state.claimedOwner=body.owner;
+   return respond(res,{ok:true,generation,claimedOwner:body.owner,duplicate});
+  }
+  if(body.action==='journal_release'){
+   if(state.claimedOwner===null){
+    const prior=state.releasedClaim,duplicate=prior?.owner===body.owner&&prior?.seq===body.expectedSeq&&prior?.digest===body.expectedDigest;
+    return respond(res,duplicate?{ok:true,generation,claimedOwner:null,duplicate:true}:{ok:false,error:'writer claim required'});
+   }
+   if(state.claimedOwner!==body.owner)return respond(res,{ok:false,error:'writer claim required'});
+   if(state.pending.length||!state.confirmed||body.expectedSeq!==state.confirmed.state.seq||body.expectedDigest!==state.confirmed.digest)return respond(res,{ok:false,error:'writer release not settled'});
+   state.releasedClaim={owner:body.owner,seq:body.expectedSeq,digest:body.expectedDigest};state.claimedOwner=null;
+   if(state.loseReleaseResponse){state.loseReleaseResponse=false;return res.destroy();}
+   return respond(res,{ok:true,generation,claimedOwner:null,duplicate:false});
+  }
+  if(['journal_init','journal_project'].includes(body.action)&&(!state.claimedOwner||state.claimedOwner!==body.owner))return respond(res,{ok:false,error:'writer claim required'});
+  if(body.action==='journal_init'){
+   const r=model.initialize(body.snapshot);
+   if(!r.ok)return respond(res,r);
+   if(state.confirmed&&state.confirmed.state.seq!==0)return respond(res,{ok:false,error:'journal already initialized'});
+   state.confirmed=r.envelope;return respond(res,read(body.owner));
+  }
+  if(body.action==='journal_project'){
+   state.projects.push(body);
+   if(state.hold)await new Promise(resolve=>state.waiters.push(resolve));
+   if(state.refuseProjection)return respond(res,{ok:false,error:'busy'});
+   const r=model.apply(state.confirmed,body.op);
+   if(!r.ok)return respond(res,r);
+   const digest=r.duplicate?state.acks.get(body.op.opId):r.envelope.digest;
+   if(digest!==body.digest||JSON.stringify(r.receipt)!==JSON.stringify(body.receipt))return respond(res,{ok:false,error:'projection receipt mismatch'});
+   if(!r.duplicate){state.confirmed=r.envelope;state.acks.set(body.op.opId,digest);state.revision++;}
+   if(state.pending[0]?.opId===body.op.opId){state.pending.shift();state.revision++;}
+   if(state.loseResponse){state.loseResponse=false;return res.destroy();}
+   return respond(res,{ok:true,generation,receipt:r.receipt,digest:state.badAck?'0'.repeat(64):digest,duplicate:r.duplicate,
+     confirmed:state.confirmed,revision:state.revision,pendingCount:state.pending.length});
+  }
+  return respond(res,{ok:false,error:'invalid unified action'});
+ });
+ const port=await listen(remote);
+ return {state,url:'http://127.0.0.1:'+port,
+   release(){state.hold=false;for(const resolve of state.waiters.splice(0))resolve();},
+   async close(){this.release();remote.closeAllConnections();await new Promise(resolve=>remote.close(resolve));}
+ };
+}
+
+async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={},sharedGas}={}){
+ const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'whiteboard-unified-'));
+ const gas=sharedGas??await mockGas();if(primed)gas.state.confirmed=structuredClone(genesis);Object.assign(gas.state,remotePatch);
+ const configPath=path.join(directory,'config.json'),listenPort=await freePort();
+ let proc=null,logs='';
+ const url='http://127.0.0.1:'+listenPort;
+ const body={mode:'synthetic-local',generation,key,viewToken,endpoint:gas.url,directory,listenPort,bootstrap:snapshot,...configPatch};
+ const http=(payload)=>localFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(r=>r.json());
+ const api=(action,extra={})=>http({action,token:viewToken,...extra});
+ function launch({bootstrap=true,initialize=bootstrap,release=false}={}){
+  const config={...body};if(!bootstrap)delete config.bootstrap;
+  fs.writeFileSync(configPath,JSON.stringify(config),{mode:0o600});
+  logs='';
+  proc=spawn(process.execPath,[serverFile,configPath,...(initialize?['--initialize']:release?['--release']:[])],{
+    env:{PATH:process.env.PATH,HOME:directory,WHITEBOARD_UNIFIED_TEST:'1',...envPatch},stdio:['ignore','pipe','pipe'],
+  });
+  proc.stdout.on('data',b=>logs+=b);proc.stderr.on('data',b=>logs+=b);
+  return proc;
+ }
+ async function ready(){
+  await eventually(async()=>{
+   if(proc.exitCode!==null)assert.fail('adapter exited: '+logs);
+   const r=await api('read_view');return r.ok;
+  },'adapter startup '+logs);
+ }
+ async function stop(){
+  if(proc&&proc.exitCode===null&&proc.signalCode===null){
+   const exit=once(proc,'exit');proc.kill('SIGTERM');
+   const killed=await Promise.race([exit.then(()=>true),sleep(3000).then(()=>false)]);
+   if(!killed){proc.kill('SIGKILL');await exit;}
+  }
+  proc=null;
+ }
+ const f={directory,gas,url,api,http,launch,ready,stop,
+  readDisk:()=>JSON.parse(fs.readFileSync(path.join(directory,'manifest.json'),'utf8')).data,
+  logs:()=>logs};
+ t.after(async()=>{await stop();if(!sharedGas)await gas.close();fs.rmSync(directory,{recursive:true,force:true});});
+ return f;
+}
+async function sse(f,t){
+ const abort=new AbortController();
+ t.after(()=>abort.abort());
+ const response=await localFetch(f.url+'/events?t='+viewToken,{signal:abort.signal});
+ assert.equal(response.status,200);
+ const reader=response.body.getReader(),decoder=new TextDecoder(),events=[];
+ let buffer='';
+ void (async()=>{
+  try{
+   for(;;){
+    const {done,value}=await reader.read();if(done)break;
+    buffer+=decoder.decode(value,{stream:true});
+    let i;while((i=buffer.indexOf('\n\n'))>=0){
+     const frame=buffer.slice(0,i);buffer=buffer.slice(i+2);
+     const data=frame.split('\n').filter(line=>line.startsWith('data:')).map(line=>line.slice(5).trim()).join('\n');
+     if(data)events.push({value:JSON.parse(data),disk:f.readDisk()});
+    }
+   }
+  }catch(e){if(!abort.signal.aborted)events.push({error:e.message});}
+ })();
+ return {events,abort:()=>abort.abort()};
+}
+function checkError(r,error){assert.equal(r.ok,false);if(error)assert.equal(r.error,error);}
+async function apply(f,head,op){
+ const expected=model.apply(head,op);
+ assert.equal(expected.ok,true,JSON.stringify(expected));
+ const actual=await f.api('journal_apply',{op});
+ assert.equal(actual.ok,true,JSON.stringify(actual));
+ assert.deepEqual(actual.receipt,expected.receipt);assert.equal(actual.committedDigest,expected.envelope.digest);
+ assert.equal(actual.digest,expected.envelope.digest);assert.equal(actual.seq,expected.envelope.state.seq);
+ assert.equal(actual.latestId,latestId(expected.envelope));return expected.envelope;
+}
+
+test('adapter startup requires explicit synthetic config, init, remote authority and generation',async t=>{
+ for(const cases of [
+  {envPatch:{WHITEBOARD_UNIFIED_TEST:'0'}},
+  {configPatch:{mode:'production'}},
+  {configPatch:{key:viewToken}},
+  {remotePatch:{readPatch:{authority:'gas'}}},
+  {remotePatch:{readPatch:{generation:'b'.repeat(64)}}},
+  {remotePatch:{readPatch:{mode:'production'}}},
+  {remotePatch:{readPatch:{pendingCount:1}}},
+  {remotePatch:{readPatch:{latestId:id(999)}}},
+ ]){
+  const f=await fixture(t,{primed:true,...cases}),proc=f.launch();
+  const exited=once(proc,'exit');
+  const code=await Promise.race([exited.then(([code])=>code),sleep(2500).then(()=>null)]);
+  assert.notEqual(code,null,'unexpected startup: '+f.logs());assert.notEqual(code,0,f.logs());
+  assert.equal(fs.existsSync(path.join(f.directory,'manifest.json')),false);
+  assert.equal(f.gas.state.projects.length,0);
+  await f.stop();
+ }
+ const f=await fixture(t),proc=f.launch({initialize:false});
+ const [code]=await once(proc,'exit');assert.notEqual(code,0,f.logs());
+ assert.equal(fs.existsSync(path.join(f.directory,'manifest.json')),false);
+ assert.equal(f.gas.state.confirmed,null);
+});
+
+test('HTTP read and durable SSE publication precede async GAS projection; one ordered timeline, immutable IDs and CAS',async t=>{
+ const f=await fixture(t);f.launch();await f.ready();
+ const stream=await sse(f,t);
+ const initial=await f.api('read_view');
+ assert.equal(initial.unified,true);assert.equal(initial.latestId,null);assert.equal(initial.seq,0);
+ checkError(await f.http({action:'read_view',token:'wrong'}));
+ checkError(await f.http({action:'journal_apply',key,op:publish(genesis,1,'secret key is not a viewer')}));
+ checkError(await f.api('publish_view',{board:board('legacy bypass')}));
+ const p=publish(genesis,1,'first');
+ f.gas.state.hold=true;
+ const committed=await apply(f,genesis,p);
+ assert.equal(committed.state.records.length,1);
+ assert.equal((await f.api('read_view')).latestId,id(1));
+ assert.equal(f.readDisk().head.digest,committed.digest);
+ assert.equal(f.readDisk().ackedSeq,0);
+ await eventually(()=>f.gas.state.projects.length===1,'unblocked local commit and queued projection');
+ assert.deepEqual(f.gas.state.confirmed,genesis);
+ // A viewer must see the committed seq immediately even while GAS is held.
+ const notification=await eventually(()=>stream.events.find(x=>x.value?.seq===1),'SSE for committed seq 1');
+ assert.equal(notification.disk.head.digest,committed.digest);
+ assert.equal(notification.disk.head.state.seq,1);
+ stream.abort();
+ const duplicate=await f.api('journal_apply',{op:p});assert.equal(duplicate.duplicate,true);
+ checkError(await f.api('journal_apply',{op:{...p,board:board('changed duplicate')}}),'operation id conflict');
+ checkError(await f.api('journal_apply',{op:publish(genesis,99,'stale')}),'snapshot conflict');
+ checkError(await f.api('journal_apply',{op:{...publish(committed,99,'wrong generation'),generation:'b'.repeat(64)}}),'generation mismatch');
+ const e2=await apply(f,committed,command(committed,'insert',id(2),2,{board:board('second')}));
+ assert.equal((await f.api('read_view')).latestId,id(2));
+ const changed=await apply(f,e2,command(e2,'edit',id(1),3,{expectedVersion:1,board:board('first edited')}));
+ assert.equal(changed.state.records[0].id,id(1));assert.equal(changed.state.records[0].version,2);
+ assert.equal((await f.api('read_view')).latestId,id(2));
+ const listed=await f.api('history_list');
+ assert.deepEqual(listed.entries.map(r=>r.id),[id(2),id(1)]);
+ assert.deepEqual(listed.orderedIds,[id(1),id(2)]);
+ const first=await f.api('history_get',{id:id(1)});
+ assert.equal(first.ok,true);assert.equal(first.entry.board.objects[0].text,'first edited');
+ checkError(await f.api('journal_apply',{op:command(changed,'delete',id(1),4,{expectedVersion:1})}),'record conflict');
+ const prior=f.readDisk();
+ assert.equal((await f.api('show_history',{id:id(1)})).ok,true);
+ assert.deepEqual(f.readDisk(),prior,'transient display command must not persist a different latest');
+ assert.equal((await f.api('read_view')).latestId,id(2));
+ const deleted=await apply(f,changed,command(changed,'delete',id(2),5,{expectedVersion:1}));
+ assert.equal((await f.api('read_view')).latestId,id(1));
+ checkError(await f.api('history_get',{id:id(2)}),'not found');
+ const empty=await apply(f,deleted,command(deleted,'delete',id(1),6,{expectedVersion:2}));
+ assert.equal((await f.api('read_view')).latestId,null);
+ assert.equal(empty.state.records.length,0);
+ checkError(await f.api('journal_apply',{op:command(empty,'publish',id(2),9,{board:board('resurrection'),evictId:null})}),'id unavailable');
+ const tombstones=await f.api('history_list',{knownIds:[id(1),id(2)]});
+ assert.deepEqual(tombstones.deletedIds,[id(1),id(2)]);
+ assert.deepEqual(tombstones.orderedIds,[]);
+ assert.equal(f.readDisk().journal.length,5);
+ assert.equal(f.readDisk().ackedSeq,0);
+ f.gas.release();
+ await eventually(()=>f.readDisk().ackedSeq===5,'all five independent projections');
+ assert.deepEqual(f.gas.state.confirmed,empty);
+ assert.deepEqual(f.gas.state.projects.map(x=>x.op.opId),[opId(1),opId(2),opId(3),opId(5),opId(6)]);
+ assert.ok(f.gas.state.requests.every(req=>req.key===key&&req.generation===generation&&req.token===undefined));
+});
+
+test('queued commits survive a process restart, exact duplicates converge, conflicting acknowledgement retains FIFO',async t=>{
+ const f=await fixture(t);f.launch();await f.ready();
+ f.gas.state.badAck=true;
+ const first=await apply(f,genesis,publish(genesis,1,'first'));
+ const second=await apply(f,first,publish(first,2,'second'));
+ await eventually(()=>f.gas.state.confirmed.state.seq===1,'remote first projection even though ACK invalid');
+ assert.equal(f.readDisk().ackedSeq,0);assert.equal(f.readDisk().head.digest,second.digest);
+ assert.ok(f.gas.state.projects.every(p=>p.op.opId===opId(1)));
+ await f.stop();f.gas.state.badAck=false;
+ f.launch({bootstrap:false});await f.ready();
+ assert.equal((await f.api('read_view')).latestId,id(2));
+ await eventually(()=>f.readDisk().ackedSeq===2,'restart acknowledges exact first and second');
+ assert.deepEqual(f.gas.state.confirmed,second);
+ const ids=f.gas.state.projects.map(p=>p.op.opId);
+ assert.ok(ids.filter(x=>x===opId(1)).length>=2,'first projection retry required');
+ assert.equal(ids.at(-1),opId(2));assert.ok(ids.slice(0,-1).every(x=>x===opId(1)));
+});
+
+test('speculative GAS FIFO is reconciled in exact order when compatible',async t=>{
+ const f=await fixture(t);f.launch();await f.ready();await f.stop();
+ const first=publish(genesis,7,'fallback first'),head=result(model.apply(genesis,first));
+ const second=command(head,'insert',id(8),8,{board:board('fallback second')});
+ f.gas.state.pending=[first,second];f.gas.state.revision=2;
+ f.launch({bootstrap:false});await f.ready();
+ await eventually(()=>f.gas.state.pending.length===0&&f.readDisk().ackedSeq===2,'fallback FIFO replay');
+ assert.deepEqual(f.gas.state.projects.map(p=>p.op.opId),[opId(7),opId(8)]);
+ assert.equal((await f.api('read_view')).latestId,id(8));
+ assert.deepEqual(f.gas.state.confirmed,result(model.apply(head,second)));
+});
+
+test('speculative GAS FIFO conflicts stay queued rather than being silently overwritten',async t=>{
+ const f=await fixture(t);f.launch();await f.ready();
+ f.gas.state.hold=true;
+ const local=publish(genesis,1,'a local commit'),head=await apply(f,genesis,local);
+ await eventually(()=>f.gas.state.projects.length===1,'local projection held');
+ const pending=publish(genesis,7,'fallback queued while distribution was unavailable');
+ // GAS accepted the fallback against its own still-confirmed genesis.
+ assert.equal(model.apply(f.gas.state.confirmed,pending).ok,true);
+ f.gas.state.pending=[pending];f.gas.state.revision++;
+ f.gas.release();
+ await eventually(()=>f.gas.state.confirmed.state.seq===1&&f.readDisk().ackedSeq===1,'first exact projection');
+ const status=await eventually(async()=>{
+  const r=await f.api('read_view');
+  return r.blocked==='pending conflict'?r:false;
+ },'adapter observes speculative conflict');
+ assert.equal(status.latestId,id(1));
+ assert.equal(status.blocked,'pending conflict');
+ checkError(await f.api('journal_apply',{op:publish(head,8,'new unrelated distributor write')}));
+ assert.deepEqual(f.gas.state.pending,[pending]);
+ assert.deepEqual(f.gas.state.confirmed,head);
+ assert.equal(f.gas.state.projects.length,1);
+ await f.stop();const proc=f.launch({bootstrap:false});
+ const outcome=await eventually(async()=>{
+  if(proc.exitCode!==null)return 'refused';
+  try{const r=await f.api('read_view');return r.ok?'read-only':false;}catch{return false;}
+ },'blocked FIFO persists across restart');
+ if(outcome==='read-only')checkError(await f.api('journal_apply',{op:publish(head,9,'unrelated post after restart')}));
+ else assert.notEqual(proc.exitCode,0);
+ assert.deepEqual(f.gas.state.pending,[pending]);
+ assert.deepEqual(f.gas.state.confirmed,head);
+ assert.equal(f.gas.state.projects.length,1);
+});
+
+test('restart refuses a remote projection rollback behind durable acknowledged sequence',async t=>{
+ const f=await fixture(t);f.launch();await f.ready();
+ const committed=await apply(f,genesis,publish(genesis,1,'locally committed'));
+ await eventually(()=>f.readDisk().ackedSeq===1,'first complete projection');
+ const before=f.readDisk();assert.equal(before.head.digest,committed.digest);
+ await f.stop();f.gas.state.confirmed=structuredClone(genesis);f.gas.state.revision++;
+ const proc=f.launch({bootstrap:false}),[code]=await once(proc,'exit');
+ assert.notEqual(code,0,f.logs());assert.deepEqual(f.readDisk(),before);
+ assert.equal(f.gas.state.projects.length,1);
+});
+
+test('full ordered timeline requires exact oldest-ID publish eviction and never evicts on insert or edit',async t=>{
+ const records=Array.from({length:20},(_,i)=>{
+  const b=normalize(board('fixture '+(i+1)));
+  return {id:id(i+1),contentId:createHash('sha256').update(JSON.stringify(b)).digest('hex'),version:1,order:i+1,inserted:false,board:b};
+ });
+ const bootstrap={...snapshot,records},initial=result(model.initialize(bootstrap));
+ const f=await fixture(t,{configPatch:{bootstrap}});f.launch();await f.ready();
+ assert.equal((await f.api('read_view')).latestId,id(20));
+ checkError(await f.api('journal_apply',{op:command(initial,'insert',id(21),21,{board:board('must not evict')})}),'history capacity');
+ checkError(await f.api('journal_apply',{op:command(initial,'publish',id(21),21,{board:board('wrong eviction'),evictId:id(2)})}),'history capacity');
+ const changed=await apply(f,initial,command(initial,'edit',id(1),22,{expectedVersion:1,board:board('edit oldest, retain order')}));
+ assert.equal(changed.state.records.length,20);assert.equal(changed.state.tombstones.length,0);
+ assert.deepEqual((await f.api('history_list')).orderedIds,records.map(r=>r.id));
+ const next=await apply(f,changed,command(changed,'publish',id(21),23,{board:board('correct eviction'),evictId:id(1)}));
+ assert.equal(next.state.records.length,20);assert.equal(next.state.tombstones.length,1);
+ assert.equal(next.state.tombstones[0].id,id(1));checkError(await f.api('history_get',{id:id(1)}),'not found');
+ const l=await f.api('history_list',{knownIds:[id(1),id(2)]});
+ assert.deepEqual(l.orderedIds,[...records.slice(1).map(r=>r.id),id(21)]);
+ assert.deepEqual(l.deletedIds,[id(1)]);
+ await eventually(()=>f.readDisk().ackedSeq===2,'two exact projections');
+ assert.deepEqual(f.gas.state.confirmed,next);
+});
+
+test('exclusive generation claim rejects separate owner and survives normal stop/restart',async t=>{
+ const f=await fixture(t);f.launch();await f.ready();
+ const firstOwner=f.gas.state.claimedOwner,ownerFile=path.join(f.directory,'owner.json'),saved=fs.readFileSync(ownerFile,'utf8');
+ assert.match(firstOwner,/^[0-9a-f-]{36}$/);assert.equal(fs.statSync(ownerFile).mode&0o077,0);
+ const other=await fixture(t,{sharedGas:f.gas});
+ const denied=other.launch(),[code]=await once(denied,'exit');
+ assert.notEqual(code,0,other.logs());assert.equal(fs.existsSync(path.join(other.directory,'manifest.json')),false);
+ assert.equal(f.gas.state.claimedOwner,firstOwner);
+ const otherOwner=JSON.parse(fs.readFileSync(path.join(other.directory,'owner.json'),'utf8')).owner;
+ assert.notEqual(otherOwner,firstOwner);
+ assert.ok(f.gas.state.requests.some(r=>['journal_read','journal_claim'].includes(r.action)&&r.owner===otherOwner));
+ await f.stop();assert.equal(f.gas.state.claimedOwner,firstOwner);
+ f.launch({bootstrap:false});await f.ready();
+ assert.equal(fs.readFileSync(ownerFile,'utf8'),saved);
+ assert.equal(f.gas.state.claimedOwner,firstOwner);
+ const committed=await apply(f,genesis,publish(genesis,1,'same owner resumed'));
+ await eventually(()=>f.readDisk().ackedSeq===1,'same owner projected');
+ assert.deepEqual(f.gas.state.confirmed,committed);
+ assert.ok(f.gas.state.projects.every(p=>p.owner===firstOwner));
+});
+test('explicit release fails without exact settled head and succeeds only after all local and remote FIFO work',async t=>{
+ const f=await fixture(t);f.launch();await f.ready();
+ const owner=f.gas.state.claimedOwner;
+ f.gas.state.refuseProjection=true;
+ const head=await apply(f,genesis,publish(genesis,1,'pending local operation'));
+ await eventually(()=>f.gas.state.projects.length>0,'unsettled projection attempted');
+ await f.stop();
+ const refused=f.launch({bootstrap:false,release:true}),[bad]=await once(refused,'exit');
+ assert.notEqual(bad,0,f.logs());assert.equal(f.gas.state.claimedOwner,owner);
+ assert.equal(f.readDisk().ackedSeq,0);assert.deepEqual(f.readDisk().head,head);
+ f.gas.state.refuseProjection=false;
+ f.launch({bootstrap:false});await f.ready();
+ await eventually(()=>f.readDisk().ackedSeq===1,'durable acknowledgement');
+ await f.stop();
+ const exactManifest=f.readDisk(),remotePending=publish(head,2,'remote fallback remains queued');
+ f.gas.state.pending=[remotePending];
+ const pendingRefused=f.launch({bootstrap:false,release:true}),[pendingBad]=await once(pendingRefused,'exit');
+ assert.notEqual(pendingBad,0,f.logs());assert.equal(f.gas.state.claimedOwner,owner);assert.deepEqual(f.readDisk(),exactManifest);
+ f.launch({bootstrap:false});await f.ready();await eventually(()=>f.readDisk().ackedSeq===2&&f.gas.state.pending.length===0,'fallback settled');
+ await f.stop();
+ f.gas.state.loseReleaseResponse=true;
+ const ambiguous=f.launch({bootstrap:false,release:true}),[ambiguousCode]=await once(ambiguous,'exit');
+ assert.notEqual(ambiguousCode,0,f.logs());assert.equal(f.gas.state.claimedOwner,null);
+ const manifestAfterRelease=f.readDisk();
+ const release=f.launch({bootstrap:false,release:true}),[released]=await once(release,'exit');
+ assert.equal(released,0,f.logs());assert.equal(f.gas.state.claimedOwner,null);assert.deepEqual(f.readDisk(),manifestAfterRelease);
+ assert.equal(f.readDisk().ackedSeq,2);
+ const request=f.gas.state.requests.filter(r=>r.action==='journal_release').at(-1);
+ assert.equal(request.owner,owner);assert.equal(request.expectedSeq,2);assert.equal(request.expectedDigest,f.readDisk().head.digest);
+ const restart=f.launch({bootstrap:false}),[restartCode]=await once(restart,'exit');
+ assert.notEqual(restartCode,0,f.logs());assert.equal(f.gas.state.claimedOwner,null);
+ assert.equal(f.gas.state.requests.filter(r=>r.action==='journal_claim').length,1);
+ assert.equal(f.readDisk().ackedSeq,2);
+});

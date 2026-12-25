@@ -1,0 +1,230 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import vm from 'node:vm';
+import {createServer} from 'node:http';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createHash,randomUUID} from 'node:crypto';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
+import {createJournalModel,latestId} from './unified-journal.mjs';
+
+const source=fs.readFileSync(new URL('../../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
+const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
+assert.ok(start>=0&&end>start);
+const normalize=b=>JSON.parse(JSON.stringify(vm.runInNewContext(source.slice(start,end)+'\nvalidate')(b)));
+const model=createJournalModel(normalize);
+const serverFile=fileURLToPath(new URL('../../.bin/whiteboard-unified-server.mjs',import.meta.url));
+const generation='a'.repeat(64),key='journal-internal-'.padEnd(48,'k'),viewToken='synthetic-view-'.padEnd(48,'v');
+const id=n=>n.toString(16).padStart(64,'0'),opId=n=>'00000000-0000-4000-8000-'+n.toString(16).padStart(12,'0');
+const board=text=>({schema:1,demo:true,objects:[{id:'title',type:'text',x:0,y:0,w:100,h:20,text}]});
+const snapshot={generation,records:[],tombstones:[],complete:true};
+const genesis=model.initialize(snapshot).envelope;
+const command=(head,type,id,n,extra)=>({generation,opId:opId(n),expectedSeq:head.state.seq,expectedDigest:head.digest,type,id,...extra});
+const publish=(head,n,text)=>command(head,'publish',id(n),n,{board:board(text),evictId:null});
+const result=r=>{assert.equal(r.ok,true,JSON.stringify(r));return r.envelope;};
+const localFetch=(url,opts={})=>fetch(url,{...opts,signal:opts.signal??AbortSignal.timeout(1500)});
+async function eventually(fn,description='condition',ms=7000){
+ const deadline=Date.now()+ms;let last;
+ while(Date.now()<deadline){
+  try{last=await fn();if(last)return last;}catch(e){last=e;}
+  await sleep(30);
+ }
+ assert.fail(description+' not satisfied: '+(last instanceof Error?last.message:JSON.stringify(last)));
+}
+async function listen(s){s.listen(0,'127.0.0.1');await once(s,'listening');return s.address().port;}
+async function freePort(){const s=createServer();const port=await listen(s);await new Promise(r=>s.close(r));return port;}
+
+const token=viewToken,stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM';
+const ownerId='00000000-0000-4000-8000-000000000001';
+const hash=b=>createHash('sha256').update(JSON.stringify(b)).digest('hex');
+// Local manual cross-CIT: execute only the reviewed GAS adapter sources
+// from a caller-specified checkout, with synthetic services and loopback HTTP.
+const gasDirectory=process.env.WHITEBOARD_GAS_ADAPTER_CHECKOUT;
+assert.ok(gasDirectory,'WHITEBOARD_GAS_ADAPTER_CHECKOUT is required');
+const expectedSources={'Code.js':'a56ecbf7b733ff65fe7875af9d5e4d2cfb01e662e345bd8c800a05f1c39b2bff','UnifiedJournal.js':'a48936751cea9a6e530cb9dff90fbae07ff7acdac08b4ffed5bb984ab4483404','UnifiedAdapter.js':'803ad398891879176f909c7b63c9a2814680053c72a221a6e3e72b3297ec762e'};
+const sources=Object.entries(expectedSources).map(([name,digest])=>{
+ const bytes=fs.readFileSync(path.join(gasDirectory,name));
+ assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,'unexpected GAS source; refuse to execute');
+ return {name,source:bytes.toString('utf8')};
+});
+function gasFixture(options={}){
+ const values={SYNTHETIC_DEMO_ENABLED:'true',BOARD_JSON_FILE_ID:'seed',VIEW_TOKEN:token,BOARD_WRITE_KEY:'old-write-key'.repeat(3),MAGIC_TOKEN:'old-magic-key'.repeat(3),
+  UNIFIED_JOURNAL_ENABLED:'true',UNIFIED_JOURNAL_ENV:'staging',UNIFIED_JOURNAL_STAGING_SCRIPT_ID:stage,UNIFIED_JOURNAL_GENERATION:generation,
+  UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
+ const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
+ const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
+  assert.match(name,/^unified-journal-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
+  if(fault.create)throw Error('quota');
+  const fileId='f'+(++calls.allocated),file=resource({name,raw,getId:()=>fileId,getName:()=>file.name,getBlob:()=>({getDataAsString:()=>file.raw}),
+   getParents:()=>{let used=false;return {hasNext:()=>!used,next:()=>{used=true;return {getId:()=>file.parent};}};},
+   parent:folderId,setTrashed:()=>assert.fail('never trash any file')});
+  if(fault.filePrivate)file.getSharingAccess=()=> 'ANYONE';
+  if(fault.fileName)file.name='wrong';
+  if(fault.fileParent)file.parent='other';
+  if(fault.fileRead)file.raw+=' ';
+  files.set(fileId,file);return file;
+ }});
+ let held=false;
+ const context=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},
+  ScriptApp:{getScriptId:()=>fault.project??stage},DriveApp:{Access:{PRIVATE:'PRIVATE'},getFolderById:id=>{calls.folderReads++;assert.equal(id,folderId);return folder;},getFileById:id=>files.get(id)},
+  Utilities:{getUuid:randomUUID,DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},
+  LockService:{getScriptLock:()=>{let own=false;return {tryLock:()=>{fault.beforeLock?.();if(fault.busy||held)return false;held=own=true;return true;},hasLock:()=>own,releaseLock:()=>{assert.equal(own,true);held=own=false;calls.released++;}};}}});
+ for(const s of sources)new vm.Script(s.source,{filename:process.cwd()+'/'+s.name}).runInContext(context);
+ const normalize=b=>JSON.parse(JSON.stringify(context.validate_(b))),model=createJournalModel(normalize);
+ const snapshot=(records=[],tombstones=[])=>({generation,records,tombstones,complete:true});
+ const post=(action,fields={},auth={key,owner:ownerId})=>context.doPost({postData:{contents:JSON.stringify({action,generation,...auth,...fields})}});
+ const claim=(owner=ownerId)=>post('journal_claim',{owner});
+ const init=(records=[],tombstones=[])=>{const got=claim();return got.ok?post('journal_init',{snapshot:snapshot(records,tombstones)}):got;};
+ const publish=(head,n,text,number=n,evictId=null)=>({generation,opId:opId(number),expectedSeq:head.state.seq,expectedDigest:head.digest,type:'publish',id:id(n),board:board(text),evictId});
+ const cmd=(head,type,n,number,extra)=>({generation,opId:opId(number),expectedSeq:head.state.seq,expectedDigest:head.digest,type,id:id(n),...extra});
+ const record=(n,order)=>{const b=normalize(board('fixture'+n));return {id:id(n),contentId:hash(b),version:1,order,inserted:false,board:b};};
+ const project=(head,op)=>{const r=model.apply(head,op);assert.equal(r.ok,true,JSON.stringify(r));return {r,response:post('journal_project',{op,receipt:r.receipt,digest:r.envelope.digest})};};
+ const file=()=>files.get(JSON.parse(values[pointer]).fileId);
+ return {values,calls,files,fault,folder,context,model,post,init,claim,snapshot,publish,cmd,record,project,file};
+}
+async function mockGas(){
+ const gas=gasFixture(),state={hold:false,loseResponse:false,loseReleaseResponse:false,waiters:[],requests:[]};
+ const remote=createServer(async(req,res)=>{
+  let raw='';for await(const buf of req)raw+=buf;
+  const body=JSON.parse(raw);state.requests.push(body);
+  if(body.action==='journal_project'&&state.hold)await new Promise(resolve=>state.waiters.push(resolve));
+  const result=gas.context.doPost({postData:{contents:raw}});
+  if(body.action==='journal_project'&&state.loseResponse){state.loseResponse=false;return res.destroy();}
+  if(body.action==='journal_release'&&state.loseReleaseResponse){state.loseReleaseResponse=false;return res.destroy();}
+  if(!res.destroyed)res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(result));
+ });
+ const port=await listen(remote);
+ return {state,gas,url:'http://127.0.0.1:'+port,
+  release(){state.hold=false;for(const resolve of state.waiters.splice(0))resolve();},
+  async close(){this.release();remote.closeAllConnections();await new Promise(resolve=>remote.close(resolve));}
+ };
+}
+async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={}}={}){
+ const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'whiteboard-unified-'));
+ const gas=await mockGas();if(primed)gas.state.confirmed=structuredClone(genesis);Object.assign(gas.state,remotePatch);
+ const configPath=path.join(directory,'config.json'),listenPort=await freePort();
+ let proc=null,logs='';
+ const url='http://127.0.0.1:'+listenPort;
+ const body={mode:'synthetic-local',generation,key,viewToken,endpoint:gas.url,directory,listenPort,bootstrap:snapshot,...configPatch};
+ const http=(payload)=>localFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(r=>r.json());
+ const api=(action,extra={})=>http({action,token:viewToken,...extra});
+ function launch({bootstrap=true,initialize=bootstrap,release=false}={}){
+  const config={...body};if(!bootstrap)delete config.bootstrap;
+  fs.writeFileSync(configPath,JSON.stringify(config),{mode:0o600});
+  logs='';
+  proc=spawn(process.execPath,[serverFile,configPath,...(initialize?['--initialize']:release?['--release']:[])],{
+    env:{PATH:process.env.PATH,HOME:directory,WHITEBOARD_UNIFIED_TEST:'1',...envPatch},stdio:['ignore','pipe','pipe'],
+  });
+  proc.stdout.on('data',b=>logs+=b);proc.stderr.on('data',b=>logs+=b);
+  return proc;
+ }
+ async function ready(){
+  await eventually(async()=>{
+   if(proc.exitCode!==null)assert.fail('adapter exited: '+logs);
+   const r=await api('read_view');return r.ok;
+  },'adapter startup '+logs);
+ }
+ async function stop(){
+  if(proc&&proc.exitCode===null&&proc.signalCode===null){
+   const exit=once(proc,'exit');proc.kill('SIGTERM');
+   const killed=await Promise.race([exit.then(()=>true),sleep(3000).then(()=>false)]);
+   if(!killed){proc.kill('SIGKILL');await exit;}
+  }
+  proc=null;
+ }
+ const f={directory,gas,url,api,http,launch,ready,stop,
+  readDisk:()=>JSON.parse(fs.readFileSync(path.join(directory,'manifest.json'),'utf8')).data,
+  logs:()=>logs};
+ t.after(async()=>{await stop();await gas.close();fs.rmSync(directory,{recursive:true,force:true});});
+ return f;
+}
+async function sse(f,t){
+ const abort=new AbortController();
+ t.after(()=>abort.abort());
+ const response=await localFetch(f.url+'/events?t='+viewToken,{signal:abort.signal});
+ assert.equal(response.status,200);
+ const reader=response.body.getReader(),decoder=new TextDecoder(),events=[];
+ let buffer='';
+ void (async()=>{
+  try{
+   for(;;){
+    const {done,value}=await reader.read();if(done)break;
+    buffer+=decoder.decode(value,{stream:true});
+    let i;while((i=buffer.indexOf('\n\n'))>=0){
+     const frame=buffer.slice(0,i);buffer=buffer.slice(i+2);
+     const data=frame.split('\n').filter(line=>line.startsWith('data:')).map(line=>line.slice(5).trim()).join('\n');
+     if(data)events.push({value:JSON.parse(data),disk:f.readDisk()});
+    }
+   }
+  }catch(e){if(!abort.signal.aborted)events.push({error:e.message});}
+ })();
+ return {events,abort:()=>abort.abort()};
+}
+function checkError(r,error){assert.equal(r.ok,false);if(error)assert.equal(r.error,error);}
+async function apply(f,head,op){
+ const expected=model.apply(head,op);
+ assert.equal(expected.ok,true,JSON.stringify(expected));
+ const actual=await f.api('journal_apply',{op});
+ assert.equal(actual.ok,true,JSON.stringify(actual));
+ assert.deepEqual(actual.receipt,expected.receipt);assert.equal(actual.committedDigest,expected.envelope.digest);
+ assert.equal(actual.digest,expected.envelope.digest);assert.equal(actual.seq,expected.envelope.state.seq);
+ assert.equal(actual.latestId,latestId(expected.envelope));return expected.envelope;
+}
+
+test('actual GAS doPost and real unified distribution HTTP: durable local commit, exact async receipts, and authenticated fallback replay',async t=>{
+ const f=await fixture(t),gas=f.gas.gas;
+ f.launch();await f.ready();
+ const init=gas.post('journal_read');assert.equal(init.ok,true);assert.deepEqual(init.confirmed,genesis);
+ const realOwner=JSON.parse(fs.readFileSync(path.join(f.directory,'owner.json'),'utf8')).owner;
+ assert.equal(init.claimed,true);assert.equal(init.claimedOwner,null);
+ assert.equal(gas.post('journal_read',{owner:realOwner}).claimedOwner,realOwner);
+ assert.equal(gas.post('journal_claim',{owner:ownerId}).error,'writer already claimed');
+ f.gas.state.hold=true;f.gas.state.loseResponse=true;
+ const first=await apply(f,genesis,publish(genesis,1,'distribution first'));
+ assert.equal((await f.api('read_view')).latestId,id(1));
+ assert.equal(f.readDisk().ackedSeq,0);
+ await eventually(()=>f.gas.state.requests.some(r=>r.action==='journal_project'),'held projection');
+ assert.deepEqual(gas.post('journal_read').confirmed,genesis);
+ f.gas.release();
+ // Projection commits despite the first lost reply; exact retry must settle.
+ await eventually(()=>f.readDisk().ackedSeq===1,'exact retry after actual GAS commit');
+ assert.deepEqual(gas.post('journal_read').confirmed,first);
+ const projectCalls=f.gas.state.requests.filter(r=>r.action==='journal_project');
+ assert.ok(projectCalls.length>=2);assert.deepEqual(projectCalls[0],projectCalls[1]);
+ await f.stop();
+ const queued=publish(first,2,'offline fallback');
+ let remote=gas.post('journal_read');const accepted=gas.post('journal_pending_accept',{op:queued,expectedRevision:remote.revision},{token});
+ assert.equal(accepted.ok,true);assert.equal(accepted.pending,true);assert.equal(accepted.latestId,id(1));assert.equal(accepted.preview.latestId,id(2));
+ const pendingHead=result(model.apply(first,queued));
+ const edited=command(pendingHead,'edit',id(2),3,{board:board('offline edit'),expectedVersion:1});
+ const acceptedEdit=gas.post('journal_pending_accept',{op:edited,expectedRevision:accepted.revision},{token});
+ assert.equal(acceptedEdit.ok,true);assert.equal(acceptedEdit.preview.latestId,id(2));
+ assert.deepEqual(gas.post('journal_read').pending,[queued,edited]);
+ f.launch({bootstrap:false});await f.ready();
+ await eventually(()=>f.readDisk().ackedSeq===3&&gas.post('journal_read').pendingCount===0,'actual fallback projection FIFO');
+ const final=result(model.apply(pendingHead,edited));
+ remote=gas.post('journal_read');
+ assert.deepEqual(remote.confirmed,final);
+ assert.equal((await f.api('read_view')).latestId,id(2));
+ assert.equal((await f.api('history_get',{id:id(2)})).entry.board.objects[0].text,'offline edit');
+ assert.deepEqual((await f.api('history_list')).orderedIds,[id(1),id(2)]);
+ assert.equal(gas.values.board_meta,undefined);assert.equal(gas.values.whiteboard_history_index,undefined);
+ assert.ok(f.gas.state.requests.every(req=>req.key===key&&req.generation===generation&&req.owner===realOwner));
+ await f.stop();assert.equal(gas.post('journal_read',{owner:realOwner}).claimedOwner,realOwner);
+ f.gas.state.loseReleaseResponse=true;
+ const ambiguous=f.launch({bootstrap:false,release:true}),[ambiguousCode]=await once(ambiguous,'exit');
+ assert.notEqual(ambiguousCode,0,f.logs());
+ assert.equal(gas.post('journal_read',{owner:realOwner}).claimed,false);
+ const release=f.launch({bootstrap:false,release:true}),[released]=await once(release,'exit');
+ assert.equal(released,0,f.logs());
+ assert.equal(gas.post('journal_read',{owner:realOwner}).claimed,false);
+ const restart=f.launch({bootstrap:false}),[refused]=await once(restart,'exit');
+ assert.notEqual(refused,0,f.logs());
+ assert.equal(gas.post('journal_read',{owner:realOwner}).claimed,false);
+});

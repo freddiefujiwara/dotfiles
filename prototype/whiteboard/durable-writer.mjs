@@ -1,5 +1,5 @@
-// Offline reference only. Not imported by the running distribution server.
-// The caller supplies a synthetic private temporary directory and a model.
+// Shared durable writer for the offline reference and explicit staging
+// daemon. Never imported by the legacy distribution service.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -14,6 +14,7 @@ const integer=x=>Number.isSafeInteger(x)&&x>=0;
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k));
 const packet=data=>({data,digest:hash(data)});
 const checkpoint=(data,seq)=>seq===0?data.genesis.digest:data.journal[seq-1]?.digest;
+const MAX_MANIFEST_BYTES=32*1024*1024;
 
 function syncDirectory(dir){
  const fd=fs.openSync(dir,'r');
@@ -33,10 +34,18 @@ function validData(d,model){
  return eq(head,d.head);
 }
 
-export function openPrototypeWriter({directory,model,initial,anchor,notify=()=>{},fault=()=>{},maxPending=100}){
- const parent=fs.realpathSync(os.tmpdir()),dir=fs.realpathSync(directory);
- if(directory!==dir||path.dirname(dir)!==parent||!path.basename(dir).startsWith('whiteboard-writer-')||
-    !fs.statSync(dir).isDirectory()||(fs.statSync(dir).mode&0o077)!==0||!integer(maxPending)||maxPending===0)throw Error('private synthetic temporary directory required');
+export function openPrototypeWriter(options){
+ return openDurableWriter(options,true);
+}
+// Stage runtime calls this only after a verified remote generation/fence.
+// An explicit private staging directory cannot be the legacy data directory.
+export function openStageWriter(options){
+ return openDurableWriter(options,false);
+}
+function openDurableWriter({directory,model,initial,anchor,notify=()=>{},fault=()=>{},maxPending=100},synthetic){
+ const parent=fs.realpathSync(os.tmpdir()),dir=fs.realpathSync(directory),stat=fs.statSync(dir);
+ const named=synthetic?path.dirname(dir)===parent&&path.basename(dir).startsWith('whiteboard-writer-'):path.basename(dir).startsWith('whiteboard-unified-');
+ if(directory!==dir||!named||!stat.isDirectory()||(stat.mode&0o077)!==0||stat.uid!==process.getuid()||!integer(maxPending)||maxPending===0)throw Error(synthetic?'private synthetic temporary directory required':'private unified staging directory required');
  const file=path.join(dir,'manifest.json'),lock=path.join(dir,'writer.lock');
  // An unclean exit leaves the lock intentionally. Never infer stale ownership
  // or remove a different process's lock. Future runtime needs OS-level fencing.
@@ -47,9 +56,11 @@ export function openPrototypeWriter({directory,model,initial,anchor,notify=()=>{
   closed=true;fs.closeSync(lockFd);fs.unlinkSync(lock);syncDirectory(dir);
  }
  function persist(next){
+  const raw=JSON.stringify(packet(next));
+  if(!synthetic&&Buffer.byteLength(raw)>MAX_MANIFEST_BYTES)throw Error('manifest capacity');
   const temp=path.join(dir,'manifest-'+randomUUID()+'.tmp');
   const fd=fs.openSync(temp,'wx',0o600);
-  try{fs.writeFileSync(fd,JSON.stringify(packet(next)));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+  try{fs.writeFileSync(fd,raw);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
   fault('beforeRename');
   fs.renameSync(temp,file);
   fault('afterRename');
@@ -63,6 +74,8 @@ export function openPrototypeWriter({directory,model,initial,anchor,notify=()=>{
  try{
   if(fs.existsSync(file)){
    if(initial!==undefined)throw Error('manifest already exists');
+   const stat=fs.lstatSync(file);
+   if(!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077)!==0||(!synthetic&&stat.size>MAX_MANIFEST_BYTES))throw Error('invalid durable manifest file');
    const p=JSON.parse(fs.readFileSync(file,'utf8'));
    if(!exact(p,['data','digest'])||hash(p.data)!==p.digest||!validData(p.data,model))throw Error('invalid durable manifest');
    if(!checkAnchor(p.data))throw Error('generation or rollback anchor mismatch');
@@ -119,5 +132,8 @@ export function openPrototypeWriter({directory,model,initial,anchor,notify=()=>{
   finally{flushing=false;}
   return outcome;
  }
- return {apply,flushOne,status,close};
+ // The durable receipt and original operation digest enable an exact replay
+ // even after later operations have advanced the projection. No mutable alias.
+ function committed(opId){const row=data.journal.find(r=>r.op.opId===opId);return row?clone(row):null;}
+ return {apply,flushOne,status,close,committed};
 }
