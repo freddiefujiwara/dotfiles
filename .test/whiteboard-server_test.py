@@ -51,7 +51,8 @@ def main():
     (cfg / "view-token").write_text(VIEW)
     # Isolated fake GAS archive: no real board, account, or network.
     archive, deleted, gas_calls = {}, set(), []
-    admission_calls = []
+    admission_calls,restore_calls = [],[]
+    markers = {}
     admission_lock = threading.Lock()
     flags = {"fail_delete": False, "bad_snapshot": False}
     entered, release = threading.Event(), threading.Event()
@@ -68,6 +69,10 @@ def main():
             assert body["token"]==VIEW
             action=body["action"]; ident=body.get("id")
             gas_calls.append(action)
+            if action in ("history_restore_info","history_restore_live"):
+                assert body["key"]==KEY
+            else:
+                assert "key" not in body
             if action=="history_list":
                 if flags.get("pause"):
                     entered.set()
@@ -97,6 +102,35 @@ def main():
                         if ident not in archive: remember(body["board"],body["rev"])
                         result={"ok":True,"retained":True,"entry":{k:v for k,v in archive[ident].items() if k!="board"}}
                         if flags.get("bad_admission"): result["entry"]["id"]="f"*64
+            elif action=="history_restore_info":
+                if flags.get("restore_key_mismatch"):
+                    result={"ok":False,"error":"forbidden","key":body["key"]}
+                elif flags.get("restore_key_echo"):
+                    result={"ok":False,"error":body["key"]}
+                elif flags.get("legacy_gas"): result={"ok":False,"error":"forbidden"}
+                elif flags.get("disable_edit"): result={"ok":False,"error":"history update disabled"}
+                elif ident in deleted:
+                    result={"ok":True,"tombstone":markers.get(ident,"1")}
+                    if flags.get("bad_restore_info"): result["tombstone"]=""
+                else: result={"ok":False,"error":"history restore changed"}
+            elif action=="history_restore_live":
+                restore_calls.append(body)
+                assert digest(body["board"])==ident==body["expectedContentId"]
+                if flags.get("pause_restore"):
+                    entered.set()
+                    assert release.wait(4)
+                with admission_lock:
+                    if flags.get("restore_key_mismatch"):
+                        result={"ok":False,"error":"forbidden","key":body["key"]}
+                    elif flags.get("legacy_gas"): result={"ok":False,"error":"forbidden"}
+                    elif flags.get("disable_edit"): result={"ok":False,"error":"history update disabled"}
+                    elif ident not in deleted or ident in archive or body["expectedTombstone"]!=markers.get(ident,"1"):
+                        result={"ok":False,"error":"history restore changed"}
+                    elif len(archive)>=20: result={"ok":False,"error":"history capacity"}
+                    else:
+                        remember(body["board"],body["rev"])
+                        deleted.remove(ident);markers.pop(ident,None)
+                        result={"ok":True,"retained":True,"entry":{k:v for k,v in archive[ident].items() if k!="board"}}
             elif action=="history_update":
                 current=archive.get(ident)
                 if flags.get("fail_update"): result={"ok":False,"error":"busy"}
@@ -487,6 +521,117 @@ def main():
         assert not thread.is_alive() and results==[(200,{"ok":False,"error":"current board changed"})]
         assert archive[racing_id]["board"]==racing and "contentId" not in archive[racing_id]
         assert get_board()==fresh and set(archive)=={racing_id}
+        # Restore is a separate explicit action, never an automatic edit
+        # admission. It must bind both the current revision and exact marker.
+        live=read_view(VIEW)[1];ident=digest(live["board"])
+        deleted.add(ident);markers[ident]="1"
+        info={"action":"history_restore_info","token":VIEW,"id":ident}
+        calls=len(gas_calls)
+        assert request({**info,"token":"wrong","key":KEY})[0]==403
+        assert request({**info,"token":KEY})[0]==403
+        assert request({**info,"id":"bad"})[0]==400
+        assert request({**info,"id":racing_id})[1]["error"]=="current board changed"
+        assert len(gas_calls)==calls
+        original_archive=dict(archive)
+        flags["bad_restore_info"]=True
+        assert request(info)[0]==502
+        flags["bad_restore_info"]=False
+        status,confirmation=request({**info,"key":"browser-supplied-credential"})
+        assert status==200 and confirmation=={"ok":True,"id":ident,"rev":live["rev"],"tombstone":"1"}
+        assert archive==original_archive and ident in deleted
+        restore={"action":"history_restore_live","token":VIEW,"id":ident,"expectedRev":live["rev"],
+                 "expectedContentId":ident,"expectedTombstone":confirmation["tombstone"]}
+        calls=len(gas_calls)
+        assert request({**restore,"token":"wrong","key":KEY})[0]==403
+        assert request({**restore,"token":KEY})[0]==403
+        assert request({**restore,"expectedContentId":racing_id})[0]==400
+        assert request({**restore,"expectedTombstone":""})[0]==400
+        assert request({**restore,"expectedTombstone":123})[0]==400
+        assert request({**restore,"expectedRev":"1"})[1]["error"]=="current board changed"
+        assert request({**restore,"id":racing_id,"expectedContentId":racing_id})[1]["error"]=="current board changed"
+        assert len(gas_calls)==calls
+        assert request({**restore,"expectedTombstone":"11111111-1111-4111-8111-111111111111"})[1]["error"]=="history restore changed"
+        markers[ident]="22222222-2222-4222-8222-222222222222"
+        assert request(restore)[1]["error"]=="history restore changed"
+        restore["expectedTombstone"]="22222222-2222-4222-8222-222222222222"
+        flags["restore_key_mismatch"]=True
+        denied={"ok":False,"error":"forbidden"}
+        assert request(info)==(200,denied)
+        assert request({**restore,"key":"browser-supplied-credential"})==(200,denied)
+        flags["restore_key_mismatch"]=False
+        flags["restore_key_echo"]=True
+        assert request(info)==(502,{"ok":False,"error":"history restore confirmation unavailable"})
+        flags["restore_key_echo"]=False
+        assert archive==original_archive and ident in deleted
+        flags["disable_edit"]=True
+        assert request(info)[1]["error"]=="history update disabled"
+        assert request(restore)[1]["error"]=="history update disabled"
+        flags["disable_edit"]=False
+        flags["legacy_gas"]=True
+        assert request(info)[1]["error"]=="forbidden" and request(restore)[1]["error"]=="forbidden"
+        flags["legacy_gas"]=False
+        for i in range(19):
+            remember({**legacy,"objects":[{**OBJ[0],"text":f"restore preserve {i}"}]},int(live["rev"])-i-1)
+        preserved=dict(archive)
+        assert len(preserved)==20 and request(restore)[1]["error"]=="history capacity"
+        assert archive==preserved and ident in deleted and markers[ident]=="22222222-2222-4222-8222-222222222222"
+        archive.pop(racing_id);preserved=dict(archive)
+        # An already-running admission cannot race a restore, even if that
+        # admission has not yet received its GAS response.
+        entered.clear();release.clear();flags["pause_admission"]=True;results=[]
+        thread=threading.Thread(target=lambda:results.append(request(prepare)))
+        thread.start();assert entered.wait(2)
+        assert request(restore)[1]["error"]=="busy"
+        release.set();thread.join(5);flags["pause_admission"]=False
+        assert not thread.is_alive() and results[0][1]["error"]=="history deleted"
+        # Restore holds the live board/queue stable during the GAS write.
+        entered.clear();release.clear();flags["pause_restore"]=True;results=[]
+        before=board_file.read_bytes(),board_file.stat().st_mtime_ns
+        with urllib.request.urlopen(url,timeout=2) as one,urllib.request.urlopen(url,timeout=2) as two:
+            assert sse_data(one)["rev"]==live["rev"]==sse_data(two)["rev"]
+            thread=threading.Thread(target=lambda:results.append(request({**restore,"board":amended,"rev":"1","key":"browser-supplied-credential"})))
+            thread.start();assert entered.wait(2)
+            assert request(restore)[1]["error"]=="busy" and request(info)[1]["error"]=="busy"
+            assert request(prepare)[1]["error"]=="busy"
+            assert post(amended)==409
+            assert publish(amended,"c"*36,int(time.time()*1000))[0]==409
+            blocked={"ok":False,"error":"history restoration in progress"}
+            assert request({"action":"insert_history","token":VIEW,"board":amended})==(409,blocked)
+            assert request({"action":"history_update","token":VIEW,"id":ident,"expectedContentId":ident,"board":amended})==(409,blocked)
+            assert request({"action":"delete_history","token":VIEW,"id":ident})==(409,blocked)
+            assert request({"action":"prepare_history_delete","token":VIEW,"id":ident,"expectedRev":live["rev"],"board":amended})==(409,blocked)
+            assert get_board()==fresh and read_view(VIEW)[1]["rev"]==live["rev"]
+            assert request({"action":"history_get","token":VIEW,"id":ident})[1]["error"]=="not found"
+            assert request({"action":"show_history","token":VIEW,"id":ident})[0]==200
+            assert sse_data(one)["action"]=="show_history" and sse_data(two)["action"]=="show_history"
+            release.set();thread.join(5);flags["pause_restore"]=False
+            assert not thread.is_alive()
+            assert results==[(200,{"ok":True,"retained":True,"editable":True,"entry":{"id":ident,"rev":live["rev"],"board":fresh}})]
+            assert restore_calls[-1]["board"]==fresh and restore_calls[-1]["rev"]==live["rev"]
+            assert ident not in deleted and ident not in markers
+            assert len(archive)==20 and all(archive[k]==v for k,v in preserved.items())
+            assert request(info)[1]["error"]=="history restore changed"
+            assert request(restore)[1]["error"]=="history restore changed"
+            assert request({"action":"history_get","token":VIEW,"id":ident,"edit":True})[1]["entry"]["board"]==fresh
+            flags["fail_update"]=True
+            edit_live={"action":"history_update","token":VIEW,"id":ident,"expectedContentId":ident,"board":amended}
+            assert request(edit_live)[1]["pending"]
+            event=sse_data(one)
+            assert event==sse_data(two) and event["entry"]["id"]==ident and event["entry"]["board"]==amended
+            assert request(restore)[1]["error"]=="busy" # durable queue must settle first
+        flags["fail_update"]=False
+        for _ in range(50):
+            if archive[ident]["board"]==amended and not json.loads((board_file.parent/"history-outbox.json").read_text()):break
+            time.sleep(.1)
+        else:raise AssertionError("restored history edit not saved")
+        assert (board_file.read_bytes(),board_file.stat().st_mtime_ns)==before
+        assert len(archive)==20 and all(archive[k]==v for k,v in preserved.items())
+        # Same raw ID can be republished with a different revision; an old
+        # confirmation is rejected before any call to GAS.
+        assert post(fresh)==200
+        calls=len(gas_calls)
+        assert request(restore)[1]["error"]=="current board changed"
+        assert len(gas_calls)==calls
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
