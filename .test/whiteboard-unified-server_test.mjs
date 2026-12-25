@@ -542,3 +542,23 @@ test('ordinary staging mode cannot enter a witnessed fixture directory',async t=
  assert.match(f.logs(),/whiteboard unified staging startup refused/);
  assert.equal(f.gas.state.requests.length,0);
 });
+
+test('production target config is explicit, pins HTTPS deployment and directory, and never sends secrets in redirect GET',async t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'whiteboard-proof-only-')),directory=path.join(root,'whiteboard-unified-production-fixture');fs.mkdirSync(directory,{mode:0o700});
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));const configPath=path.join(directory,'config.json');
+ const {validCutoverProofConfig}=await import('../prototype/whiteboard/cutover-rehearsal-admission.mjs');
+ const {validTransportScope}=await import('../.bin/whiteboard-transport-contract.mjs');
+ const env={},requests=[],fakeSignal={timeout:ms=>({ms})};
+ const fakeFetch=async(url,options)=>{requests.push({url,options});return requests.length===1?{status:303,headers:{get:()=> 'https://script.googleusercontent.com/fixture'}}:{status:200,ok:true,json:async()=>({ok:true})};};
+ const source=fs.readFileSync(serverFile,'utf8'),begin=source.indexOf('const fail='),end=source.indexOf('function ownerFor');
+ const {loadConfig,createRemote}=vm.runInNewContext(source.slice(begin,end)+'\n({loadConfig,createRemote})',{fs,path,os,process:{getuid:()=>process.getuid(),env},URL,createJournalModel,AbortSignal:fakeSignal,fetch:fakeFetch,validCutoverProofConfig,validTransportScope,cutoverDirectoryDigest});
+ const scope=id(888),owner='00000000-0000-4000-8000-000000000001',scriptId='synthetic-stage',deploymentId='synthetic-deployment';
+ const proof={policy:'two-system-async',scope,scriptId,deploymentId,expectedOwner:owner,proofDigest:id(12),legacyCaptureDigest:id(13),genesisDigest:genesis.digest,legacyRevisionBase:1000,writerDirectoryDigest:cutoverDirectoryDigest(generation,owner,directory)};
+ const config={mode:'production-two-system',generation,key,viewToken,endpoint:'https://script.google.com/macros/s/'+deploymentId+'/exec',directory,listenPort:40001,transportScope:scope,cutoverProof:proof,remoteTimeoutMs:90000};
+ const read=c=>{fs.writeFileSync(configPath,JSON.stringify(c),{mode:0o600});return loadConfig(configPath);};
+ assert.throws(()=>read(config),/staging fence required/);env.WHITEBOARD_UNIFIED_TWO_SYSTEM_PRODUCTION='1';
+ env.WHITEBOARD_UNIFIED_TEST='1';assert.throws(()=>read(config),/staging fence required/);delete env.WHITEBOARD_UNIFIED_TEST;
+ for(const bad of [{...config,endpoint:'https://script.google.com/macros/s/other-deployment/exec'},{...config,endpoint:config.endpoint+'?x=1'},{...config,transportScope:id(55)},{...config,cutoverProof:{...proof,writerDirectoryDigest:id(8)}}])assert.throws(()=>read(bad));
+ assert.equal(requests.length,0);const c=read(config);assert.equal(c.mode,'production-two-system');
+ await createRemote(c)('journal_read');assert.equal(requests.length,2);assert.equal(requests[0].options.signal.ms,90000);assert.equal(requests[1].options.signal,requests[0].options.signal);assert.equal(requests[1].options.body,undefined);
+});

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
 import {latestId} from './unified-journal.mjs';
 
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -19,6 +20,27 @@ const MAX_MANIFEST_BYTES=32*1024*1024;
 function syncDirectory(dir){
  const fd=fs.openSync(dir,'r');
  try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+}
+// Linux process lifetime lock, only for a new explicitly selected test directory.
+// Keep the same pathname permanently: an older wx-based writer cannot enter.
+// Existing empty legacy sentinel is refused, never removed or converted.
+function openKernelLock(lock,dir){
+ const marker='whiteboard-flock-v1\n';
+ const flags=fs.constants.O_RDWR|fs.constants.O_NOFOLLOW;
+ let fd,created=false;
+ try{fd=fs.openSync(lock,flags|fs.constants.O_CREAT|fs.constants.O_EXCL,0o600);created=true;}
+ catch(e){if(e.code!=='EEXIST')throw e;fd=fs.openSync(lock,flags);}
+ try{
+  const st=fs.fstatSync(fd);
+  if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o077)!==0||st.nlink!==1||
+     (!created&&(st.size!==Buffer.byteLength(marker)||fs.readFileSync(fd,'utf8')!==marker)))throw Error('unrecognized writer lock');
+  const acquired=spawnSync('/usr/bin/flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]});
+  if(acquired.status!==0)throw Error('writer lock unavailable');
+  const current=fs.lstatSync(lock);
+  if(current.dev!==st.dev||current.ino!==st.ino)throw Error('writer lock replaced');
+  if(created){fs.writeFileSync(fd,marker);fs.fsyncSync(fd);syncDirectory(dir);}
+  return fd;
+ }catch(e){fs.closeSync(fd);throw e;}
 }
 function validData(d,model){
  if(!exact(d,['genesis','head','journal','ackedSeq'])||!model.verify(d.genesis)||d.genesis.state.seq!==0||
@@ -42,18 +64,18 @@ export function openPrototypeWriter(options){
 export function openStageWriter(options){
  return openDurableWriter(options,false);
 }
-function openDurableWriter({directory,model,initial,anchor,expectedGenesisDigest,notify=()=>{},fault=()=>{},maxPending=100},synthetic){
+function openDurableWriter({directory,model,initial,anchor,expectedGenesisDigest,notify=()=>{},fault=()=>{},maxPending=100,kernelLock=false},synthetic){
  const parent=fs.realpathSync(os.tmpdir()),dir=fs.realpathSync(directory),stat=fs.statSync(dir);
  const named=synthetic?path.dirname(dir)===parent&&path.basename(dir).startsWith('whiteboard-writer-'):path.basename(dir).startsWith('whiteboard-unified-');
  if(directory!==dir||!named||!stat.isDirectory()||(stat.mode&0o077)!==0||stat.uid!==process.getuid()||!integer(maxPending)||maxPending===0)throw Error(synthetic?'private synthetic temporary directory required':'private unified staging directory required');
  const file=path.join(dir,'manifest.json'),lock=path.join(dir,'writer.lock');
  // An unclean exit leaves the lock intentionally. Never infer stale ownership
  // or remove a different process's lock. Future runtime needs OS-level fencing.
- const lockFd=fs.openSync(lock,'wx',0o600);
+ const lockFd=kernelLock?openKernelLock(lock,dir):fs.openSync(lock,'wx',0o600);
  let data,closed=false,stopped=false,flushing=false;
  function close(){
   if(closed)return;
-  closed=true;fs.closeSync(lockFd);fs.unlinkSync(lock);syncDirectory(dir);
+  closed=true;fs.closeSync(lockFd);if(!kernelLock){fs.unlinkSync(lock);syncDirectory(dir);}
  }
  function persist(next){
   const raw=JSON.stringify(packet(next));

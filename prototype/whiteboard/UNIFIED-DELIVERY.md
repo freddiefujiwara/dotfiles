@@ -655,3 +655,64 @@ planning. A signed local manifest alone cannot detect restoration of an
 older valid signed manifest; the trusted external anchor cannot be supplied
 from that same potentially rolled-back file. No actual production
 deployment, key creation, configuration, migration or activation occurs.
+
+## Two-system asynchronous production path (explicit, off by default)
+
+The selected production design uses the existing distributor and GAS only.
+Local durability precedes immediate SSE; GAS receives the same exact FIFO
+asynchronously. No third witness service, signed per-operation checkpoint,
+new paid service or synchronous GAS acknowledgement is required. If the
+local storage is destroyed or restored to an old snapshot before GAS has
+acknowledged an operation, loss or undetected rollback of the unreplicated
+operation remains possible. The witnessed synthetic/attestation paths above
+remain separate; the two-system policy is not an independent high-water proof.
+
+This is not an instruction to switch a running system. Production separately
+requires operator approval, actual isolated verification and checked backups.
+The new runtime requires `mode: "production-two-system"`,
+`WHITEBOARD_UNIFIED_TWO_SYSTEM_PRODUCTION=1` (no test flag), the exact GAS
+HTTPS `/macros/s/<deploymentId>/exec` URL and a private, separate
+`whiteboard-unified-production-*` directory not directly in the temporary
+root. The `cutoverProof` extends the existing config with the exact
+`policy: "two-system-async"`, `scope`, `scriptId`, `deploymentId` and matching
+GAS management proof; unknown/mixed proof modes are refused. Existing staging
+settings do not enable this. The GAS timeout may be explicitly 15–90 seconds;
+one redirect follows without forwarding the credentials. Never set a new
+mode on a currently running legacy writer or reuse its directory.
+
+1. Close old write ingress, stop/drain the old writer, resolve all pending
+   local, GAS and browser drafts. Verify every still-deployed old GAS URL
+   rejects writes (archive old deployments that do not enforce the fence).
+   Do not rely on merely setting a proof flag or on getService().getUrl()
+   alone as evidence that all old versions are disabled. Keep legacy storage
+   and an operator-verified recoverable backup. Capture complete history,
+   raw board and tombstones twice; both must agree exactly.
+2. Use the existing one-time phase workflow with an owner-private GAS folder
+   and new distinct secret. GAS checks the exact approved script ID and
+   deployed URL; distributor config pins the same ID, URL, scope, owner,
+   directory and proof digest. The proof compares `gasCheckpoint` with
+   `distributorCheckpoint` (genesis, seq 0), not `externalCheckpoint`.
+3. Advance legacy → prepared → fenced only after the actual checks. Run
+   initialization in a separately approved operation; this creates the
+   verified GAS and local genesis but exits before opening HTTP/SSE. Read
+   back both **actual** heads and all IDs/order/tombstones before operator
+   transition fenced → active. Start the distributor, verify authenticated
+   transport scope/generation on both, then reopen front ingress.
+4. On restart, the Linux kernel flock in the new directory permits only
+   one writer and releases on process exit/power loss. The persistent lock
+   inode prevents an older wx-based binary starting in that directory;
+   an unrecognized old/empty lock is refused rather than removed. Existing
+   old-mode lock semantics are unchanged. Retain the persistent lock file.
+   Ordinary compatible GAS drafts replay in FIFO; conflicting drafts remain
+   preserved and stop new unique writes until resolved. No automatic legacy
+   rollback after accepting unified operations, and no automatic deletion
+   of old data. If a cutover must be abandoned before the first unified write,
+   obtain separate approval and verify that both sides and all drafts remain
+   at agreed genesis before reverting the fence.
+
+The `synthetic-production-two-system` variant is an explicitly test-only
+loopback fixture, never accepted with a real endpoint. Production URL and
+flag validation is unit tested with mocked fetch only. Actual production
+settings and data are not exercised by the local suite. Before activation,
+run the approved isolated real environment test and verify that the actual
+GAS service URL matches the expected deployment (Apps Script [Service.getUrl](https://developers.google.com/apps-script/reference/script/service#getUrl())).

@@ -41,13 +41,15 @@ function normalize(s) {
 const model=createJournalModel(normalize);
 const witnessedMode=c=>['synthetic-witnessed','synthetic-witnessed-projection'].includes(c.mode);
 const projectionMode=c=>c.mode==='synthetic-witnessed-projection';
-const remoteMode=c=>projectionMode(c)?'staging-synthetic-witnessed':c.mode==='synthetic-cutover-rehearsal'?'staging-cutover-rehearsal':'staging-isolated';
+const productionTwoSystem=c=>['production-two-system','synthetic-production-two-system'].includes(c.mode);
+const cutoverMode=c=>c.mode==='synthetic-cutover-rehearsal'||productionTwoSystem(c);
+const remoteMode=c=>projectionMode(c)?'staging-synthetic-witnessed':productionTwoSystem(c)?'production-two-system':cutoverMode(c)?'staging-cutover-rehearsal':'staging-isolated';
 const required=['mode','generation','key','viewToken','endpoint','directory','listenPort'];
 function loadConfig(file){
  const real=fs.realpathSync(file),stat=fs.statSync(real);
  if(real!==path.resolve(file)||!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077)!==0)throw Error('private configuration file required');
  const c=JSON.parse(fs.readFileSync(real,'utf8'));
- const rehearsal=c.mode==='synthetic-cutover-rehearsal',witnessed=witnessedMode(c);
+ const rehearsal=cutoverMode(c),witnessed=witnessedMode(c);
  if(!exact(c,[...required,...['bootstrap','remoteTimeoutMs','transportScope'].filter(k=>Object.hasOwn(c,k)),...(rehearsal?['cutoverProof']:[]),...(witnessed?['witness','witnessIdentity','witnessGenesis']:[])])||
     !idOK(c.generation)||!privateSecret(c.key)||!privateSecret(c.viewToken)||c.key===c.viewToken||
     !integer(c.listenPort)||c.listenPort>65535||typeof c.directory!=='string'||Object.hasOwn(c,'transportScope')&&!validTransportScope(c.transportScope))throw Error('invalid unified configuration');
@@ -61,13 +63,19 @@ function loadConfig(file){
   ['hostDigest','writerDirectoryDigest','proofDigest'].every(k=>idOK(wi[k]))&&idOK(c.witnessGenesis)&&
   exact(c.witness,['mode','endpoint','jwk','keyId','clientToken'])&&c.witness.mode==='synthetic-witness';
  if(gated){createWitnessClient(c.witness);if(new URL(c.witness.endpoint).origin===url.origin)throw Error('independent witness endpoint required');}
- const cutover=rehearsal&&loopback&&process.env.WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL==='1'&&validCutoverProofConfig(c.cutoverProof);
+ const proof=c.cutoverProof,validProof=rehearsal&&validCutoverProofConfig(proof)&&(proof.policy!=='two-system-async'||proof.scope===c.transportScope);
+ const cutover=c.mode==='synthetic-cutover-rehearsal'&&loopback&&process.env.WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL==='1'&&validProof&&!Object.hasOwn(proof,'scriptId');
+ const twoProof=validProof&&proof.policy==='two-system-async'&&Object.hasOwn(proof,'scriptId')&&Object.hasOwn(proof,'deploymentId');
+ const prod=c.mode==='production-two-system'&&twoProof&&process.env.WHITEBOARD_UNIFIED_TWO_SYSTEM_PRODUCTION==='1'&&process.env.WHITEBOARD_UNIFIED_TEST!=='1'&&c.listenPort>=1024&&url.href==='https://script.google.com/macros/s/'+proof.deploymentId+'/exec';
+ const simulatedProd=c.mode==='synthetic-production-two-system'&&twoProof&&loopback&&process.env.WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL==='1';
  const stage=c.mode==='staging-isolated'&&url.protocol==='https:'&&url.hostname==='script.google.com'&&/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url.pathname)&&c.listenPort>=1024;
- if((!local&&!stage&&!cutover&&!gated)||url.username||url.password||url.search||url.hash)throw Error('staging fence required');
- if(Object.hasOwn(c,'remoteTimeoutMs')&&(!stage||!integer(c.remoteTimeoutMs)||c.remoteTimeoutMs<15000||c.remoteTimeoutMs>90000))throw Error('invalid staging remote timeout');
+ if((!local&&!stage&&!cutover&&!gated&&!prod&&!simulatedProd)||url.username||url.password||url.search||url.hash)throw Error('staging fence required');
+ if(Object.hasOwn(c,'remoteTimeoutMs')&&(!stage&&!prod||!integer(c.remoteTimeoutMs)||c.remoteTimeoutMs<15000||c.remoteTimeoutMs>90000))throw Error('invalid staging remote timeout');
  const dir=fs.realpathSync(c.directory),ds=fs.statSync(dir);
  if(dir!==c.directory||!path.basename(dir).startsWith('whiteboard-unified-')||!ds.isDirectory()||ds.uid!==process.getuid()||(ds.mode&0o077)!==0)throw Error('private unified directory required');
- if(cutover&&(path.dirname(dir)!==fs.realpathSync(os.tmpdir())||!path.basename(dir).startsWith('whiteboard-unified-cutover-rehearsal-')||cutoverDirectoryDigest(c.generation,c.cutoverProof.expectedOwner,dir)!==c.cutoverProof.writerDirectoryDigest))throw Error('private cutover rehearsal directory required');
+ if((cutover||simulatedProd)&&(path.dirname(dir)!==fs.realpathSync(os.tmpdir())||!path.basename(dir).startsWith('whiteboard-unified-cutover-rehearsal-')||cutoverDirectoryDigest(c.generation,proof.expectedOwner,dir)!==proof.writerDirectoryDigest))throw Error('private cutover rehearsal directory required');
+ if(prod&&(!path.basename(dir).startsWith('whiteboard-unified-production-')||path.dirname(dir)===fs.realpathSync(os.tmpdir())||cutoverDirectoryDigest(c.generation,proof.expectedOwner,dir)!==proof.writerDirectoryDigest))throw Error('private production directory required');
+ if(path.basename(dir).startsWith('whiteboard-unified-production-')&&!prod)throw Error('production directory cannot enter another mode');
  if(path.basename(dir).startsWith('whiteboard-unified-witness-')&&!gated)throw Error('witnessed fixture cannot use ordinary stage');
  if(gated&&projectionMode(c)!==path.basename(dir).startsWith('whiteboard-unified-witness-projection-'))throw Error('witness projection directory mismatch');
  if(gated&&(path.dirname(dir)!==fs.realpathSync(os.tmpdir())||!path.basename(dir).startsWith('whiteboard-unified-witness-')||cutoverDirectoryDigest(c.generation,wi.owner,dir)!==wi.writerDirectoryDigest))throw Error('private witnessed fixture directory required');
@@ -81,7 +89,7 @@ function createRemote(c){
   let r=await fetch(c.endpoint,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify({action,generation:c.generation,key:c.key,...params}),signal,redirect:'manual'});
   // Apps Script ContentService normally redirects to a read-once result URL.
   // Never forward the POST body or credential to a redirected endpoint.
-  if([302,303].includes(r.status)&&c.mode==='staging-isolated'){
+  if([302,303].includes(r.status)&&['staging-isolated','production-two-system'].includes(c.mode)){
    const url=new URL(r.headers.get('location'));
    if(url.protocol!=='https:'||url.hostname!=='script.googleusercontent.com'||url.username||url.password)throw Error('invalid response redirect');
    r=await fetch(url,{signal,redirect:'error'});
@@ -116,7 +124,7 @@ async function start(c,initialize,release){
  if(initialize&&(exists||!c.bootstrap))throw Error('explicit initial snapshot required, existing manifest cannot be initialized');
  if(!exists&&!initialize)throw Error('manifest missing; explicit initialization required');
  const bootstrapPlan=initialize?planBootstrap({snapshot:c.bootstrap,model,generation:c.generation,key:c.key}):null;
- const rehearsal=c.mode==='synthetic-cutover-rehearsal',witnessed=witnessedMode(c);
+ const rehearsal=cutoverMode(c),witnessed=witnessedMode(c);
  if(witnessed&&release)throw Error('synthetic witnessed release disabled');
  if(witnessed&&initialize&&bootstrapPlan.envelope.digest!==c.witnessGenesis)throw Error('witnessed genesis mismatch');
  const proof=c.cutoverProof,projectionWitnessed=projectionMode(c),projectionClient=projectionWitnessed?createWitnessClient(c.witness):null;
@@ -182,7 +190,7 @@ async function start(c,initialize,release){
  let blocked=remote.blocked?'pending conflict':null,recovering=remote.pending.length>0,syncing=false,closed=false;
  let displayCursor=Date.now(),display=null,historyChanged=null;
  const writer=witnessed?await openWitnessedWriter({mode:'synthetic-commit-witness',directory:c.directory,model,initial,genesis:c.witnessGenesis,identity:c.witnessIdentity,witness:c.witness,remoteAnchor:anchor,notify:(result,s)=>broadcastCommit(result,s)}):
-  openStageWriter({directory:c.directory,model,initial,anchor,expectedGenesisDigest:proof?.genesisDigest,notify:result=>broadcastCommit(result)});
+  openStageWriter({directory:c.directory,model,initial,anchor,kernelLock:c.mode==='synthetic-local'||(rehearsal&&proof.policy==='two-system-async'),expectedGenesisDigest:proof?.genesisDigest,notify:result=>broadcastCommit(result)});
  if(witnessed&&!writer.status().ok){writer.close();throw Error('witnessed startup reconciliation required');}
  if(writer.status().ackedSeq>anchor.seq){writer.close();throw Error('remote rollback behind durable acknowledgement');}
  if(rehearsal){
