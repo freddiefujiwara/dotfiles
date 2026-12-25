@@ -171,3 +171,11 @@ modified. No history is evicted by these checks. Ordinary publishing retains
 its existing behavior. A later migration must obtain a consistent, complete
 snapshot and resolve every diagnostic before switching write authority. These
 tests do not establish production data readiness or enable a new API.
+
+### Unified whiteboard distributor writer (phase 3 prototype)
+
+The optional offline reference model in
+[`prototype/whiteboard/`](prototype/whiteboard/README.md) exercises atomic
+local manifest commits, durable projection replay and rollback fencing with
+synthetic fixtures. It is not connected to the live distribution service or
+GAS. Run `node --test .test/whiteboard-durable-writer_test.mjs`.
