@@ -79,7 +79,7 @@ function broadcast() {
   const msg = `data: ${payload()}\n\n`;
   for (const res of clients) { try { res.write(msg); } catch {} }
 }
-let deletingHistory=false;
+let deletingHistory=false,restoringHistory=false,historyEditsInFlight=0;
 const validHistoryId=id=>typeof id==='string'&&/^[a-f0-9]{64}$/.test(id);
 
 function saveCurrent(next,postId=null,submittedAt=Date.now()){
@@ -96,7 +96,7 @@ function saveCurrent(next,postId=null,submittedAt=Date.now()){
 
 async function gasRequest(action,params={}){
   const resp=await fetch(HISTORY_ENDPOINT,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},
-    body:JSON.stringify({action,token:viewToken,...params}),signal:AbortSignal.timeout(action==='history_update'?15000:6000)});
+    body:JSON.stringify({action,token:viewToken,...params}),signal:AbortSignal.timeout(['history_update','history_restore_live'].includes(action)?15000:6000)});
   if(!resp.ok)throw Error('history unavailable');
   return resp.json();
 }
@@ -156,9 +156,9 @@ async function prepareHistoryEdit(body,json){
  if(!validHistoryId(body.id)||body.expectedContentId!==body.id)
   return json(400,{ok:false,error:'invalid history update'});
  const {id}=body,original=board,originalRev=rev;
- const currentError=()=>board!==original||rev!==originalRev?'current board changed':deletingHistory?'busy':null;
+ const currentError=()=>board!==original||rev!==originalRev?'current board changed':deletingHistory||restoringHistory?'busy':null;
  if(!original||hash(original)!==id)return json(200,{ok:false,error:'current board changed'});
- if(deletingHistory)return json(200,{ok:false,error:'busy'});
+ if(deletingHistory||restoringHistory)return json(200,{ok:false,error:'busy'});
  try{
   const admission=await gasRequest('history_prepare_edit',{id,expectedContentId:id,rev:originalRev,board:original});
   const changed=currentError();
@@ -179,6 +179,57 @@ async function prepareHistoryEdit(body,json){
   return json(200,result);
  }catch{return json(502,{ok:false,error:'history preparation unconfirmed'});}
 }
+// Explicitly revive only a deleted history ID which is still the immutable
+// live board. The confirmation binds both the live revision and the exact
+// tombstone generation. All state/geometry sent to GAS comes from this server.
+const validTombstone=value=>typeof value==='string'&&value!==key&&value!==viewToken&&/^(?:1|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i.test(value);
+// Only documented policy codes are exposed. Never forward arbitrary GAS data
+// in a response to a request carrying the distributor's private write key.
+const restorePolicyErrors=new Set(['busy','forbidden','history update disabled','history restore changed','history capacity','invalid id','invalid revision','invalid request']);
+function restorePolicyError(result){
+ if(!restorePolicyErrors.has(result.error))throw Error('invalid restore rejection');
+ return {ok:false,error:result.error};
+}
+async function historyRestoreInfo(body,json){
+ if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+ if(!validHistoryId(body.id))return json(400,{ok:false,error:'invalid history id'});
+ const {id}=body,original=board,originalRev=rev;
+ if(!original||hash(original)!==id)return json(200,{ok:false,error:'current board changed'});
+ if(deletingHistory||restoringHistory)return json(200,{ok:false,error:'busy'});
+ try{
+  const result=await gasRequest('history_restore_info',{id,key});
+  if(board!==original||rev!==originalRev)return json(200,{ok:false,error:'current board changed'});
+  if(deletingHistory||restoringHistory)return json(200,{ok:false,error:'busy'});
+  if(result.ok===false)return json(200,restorePolicyError(result));
+  if(result.ok!==true||!validTombstone(result.tombstone))throw Error('invalid restore confirmation');
+  return json(200,{ok:true,id,rev:originalRev,tombstone:result.tombstone});
+ }catch{return json(502,{ok:false,error:'history restore confirmation unavailable'});}
+}
+async function restoreHistoryLive(body,json){
+ if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+ if(!validHistoryId(body.id)||body.expectedContentId!==body.id||typeof body.expectedRev!=='string'||!validTombstone(body.expectedTombstone))
+  return json(400,{ok:false,error:'invalid history restoration'});
+ const {id}=body,original=board,originalRev=rev;
+ if(!original||hash(original)!==id||body.expectedRev!==originalRev)return json(200,{ok:false,error:'current board changed'});
+ if(deletingHistory||restoringHistory||historyEditsInFlight||queue.entries().length)return json(200,{ok:false,error:'busy'});
+ restoringHistory=true;
+ editCache.delete(id);
+ try{
+  const result=await gasRequest('history_restore_live',{id,expectedContentId:id,rev:originalRev,board:original,expectedTombstone:body.expectedTombstone,key});
+  if(result.ok===false)return json(200,restorePolicyError(result));
+  if(result.ok!==true||result.retained!==true||result.entry?.id!==id||result.entry.rev!==originalRev||result.entry.contentId!==undefined)
+   throw Error('invalid history restoration');
+  // GAS confirmed the raw same-ID archive. The next edit still uses normal
+  // history_update CAS and fetches a fresh authorized snapshot if necessary.
+  return json(200,{ok:true,retained:true,editable:true,entry:{id,rev:originalRev,board:original}});
+ }catch{return json(502,{ok:false,error:'history restoration unconfirmed'});}
+ finally{editCache.delete(id);restoringHistory=false;}
+}
+// A restore cannot overlap a mutation that is already awaiting GAS.
+async function runHistoryEdit(fn,body,json){
+ historyEditsInFlight++;
+ try{return await fn(body,json);}finally{historyEditsInFlight--;}
+}
 async function updateHistory(body,json){
  if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
  if(!validHistoryId(body.id)||!validHistoryId(body.expectedContentId))
@@ -197,6 +248,7 @@ async function updateHistory(body,json){
    entry=result.entry;
    if(entry?.id!==body.id||hash(validate(entry.board))!==(entry.contentId??body.id))throw Error('invalid history');
   }
+  if(restoringHistory)return json(409,{ok:false,error:'history restoration in progress'});
   if(deletingHistory)return json(409,{ok:false,error:'history deletion in progress'});
   const result=queue.accept(entry,body.expectedContentId,next);
   editCache.delete(body.id);
@@ -207,6 +259,7 @@ queue.kick();
 async function deleteHistory(body,json){
   if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
   if(!validHistoryId(body.id))return json(400,{ok:false,error:'invalid history id'});
+  if(restoringHistory)return json(409,{ok:false,error:'history restoration in progress'});
   if(deletingHistory||queue.entries().length)return json(409,{ok:false,error:'history synchronization in progress'});
   if(body.expectedRev!==undefined&&body.expectedRev!==rev)return json(409,{ok:false,error:'current board changed'});
   deletingHistory=true;
@@ -292,11 +345,14 @@ const server = http.createServer((req, res) => {
         }
         if(['history_get','history_list'].includes(body.action))return await readHistory(body,json);
         if(body.action==='delete_history')return await deleteHistory(body,json);
-        if(body.action==='history_prepare_edit')return await prepareHistoryEdit(body,json);
+        if(body.action==='history_prepare_edit')return await runHistoryEdit(prepareHistoryEdit,body,json);
+        if(body.action==='history_restore_info')return await historyRestoreInfo(body,json);
+        if(body.action==='history_restore_live')return await restoreHistoryLive(body,json);
+        if(restoringHistory&&body.action!=='show_history')return json(409,{ok:false,error:'history restoration in progress'});
         // Serialize all live mutations against an in-flight archive deletion.
         // Reads and display-only commands may continue.
         if(deletingHistory&&body.action!=='show_history')return json(409,{ok:false,error:'history deletion in progress'});
-        if(body.action==='history_update')return await updateHistory(body,json);
+        if(body.action==='history_update')return await runHistoryEdit(updateHistory,body,json);
         if(body.action==='insert_history'){
           if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
           const next=validate(body.board),digest=hash(next);
@@ -328,7 +384,9 @@ const server = http.createServer((req, res) => {
           // Older browser bundles can request a live replacement for a URL
           // now occupied by an edited archive. Fail closed in that case.
           let list;
+          historyEditsInFlight++;
           try{list=await lookupHistory(body.id);}catch{return json(502,{ok:false,error:'history unavailable'});}
+          finally{historyEditsInFlight--;}
           if(deletingHistory||body.expectedRev!==rev)return json(409,{ok:false,error:'current board changed'});
           if(list.entries.some(e=>e.id===body.id&&e.contentId!==undefined))return json(409,{ok:false,error:'live and edited history share this id'});
         }
