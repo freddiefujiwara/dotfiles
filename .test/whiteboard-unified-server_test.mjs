@@ -13,6 +13,7 @@ import {cutoverDirectoryDigest} from '../prototype/whiteboard/cutover-rehearsal-
 import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
+import {normalize as daemonNormalize} from '../prototype/whiteboard/normalize-board.mjs';
 
 const source=fs.readFileSync(new URL('../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
 const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
@@ -433,7 +434,7 @@ test('isolated stage remote timeout is explicitly bounded; default and one safe 
   if(requests.length%2===1)return {status:302,headers:{get:()=> 'https://script.googleusercontent.com/synthetic-result'}};
   return {status:200,ok:true,json:async()=>({ok:true})};
  };
- const {loadConfig,createRemote}=vm.runInNewContext(source.slice(begin,end)+'\n({loadConfig,createRemote})',{fs,path,process:{getuid:()=>process.getuid(),env:{WHITEBOARD_UNIFIED_TEST:'1'}},URL,createJournalModel,AbortSignal:fakeSignal,fetch:fakeFetch});
+ const {loadConfig,createRemote}=vm.runInNewContext(source.slice(begin,end)+'\n({loadConfig,createRemote})',{fs,path,process:{getuid:()=>process.getuid(),env:{WHITEBOARD_UNIFIED_TEST:'1'}},URL,createJournalModel,normalize:daemonNormalize,AbortSignal:fakeSignal,fetch:fakeFetch});
  const stage={mode:'staging-isolated',generation,key,viewToken,endpoint:'https://script.google.com/macros/s/synthetic-stage/exec',directory,listenPort:40001,bootstrap:snapshot};
  const read=config=>{fs.writeFileSync(configPath,JSON.stringify(config),{mode:0o600});return loadConfig(configPath);};
  for(const value of [14999,90001,15000.5,'90000',null,0])assert.throws(()=>read({...stage,remoteTimeoutMs:value}),/invalid staging remote timeout/);
@@ -551,7 +552,7 @@ test('production target config is explicit, pins HTTPS deployment and directory,
  const env={},requests=[],fakeSignal={timeout:ms=>({ms})};
  const fakeFetch=async(url,options)=>{requests.push({url,options});return requests.length===1?{status:303,headers:{get:()=> 'https://script.googleusercontent.com/fixture'}}:{status:200,ok:true,json:async()=>({ok:true})};};
  const source=fs.readFileSync(serverFile,'utf8'),begin=source.indexOf('const fail='),end=source.indexOf('function ownerFor');
- const {loadConfig,createRemote}=vm.runInNewContext(source.slice(begin,end)+'\n({loadConfig,createRemote})',{fs,path,os,process:{getuid:()=>process.getuid(),env},URL,createJournalModel,AbortSignal:fakeSignal,fetch:fakeFetch,validCutoverProofConfig,validTransportScope,cutoverDirectoryDigest});
+ const {loadConfig,createRemote}=vm.runInNewContext(source.slice(begin,end)+'\n({loadConfig,createRemote})',{fs,path,os,process:{getuid:()=>process.getuid(),env},URL,createJournalModel,normalize:daemonNormalize,AbortSignal:fakeSignal,fetch:fakeFetch,validCutoverProofConfig,validTransportScope,cutoverDirectoryDigest});
  const scope=id(888),owner='00000000-0000-4000-8000-000000000001',scriptId='synthetic-stage',deploymentId='synthetic-deployment';
  const proof={policy:'two-system-async',scope,scriptId,deploymentId,expectedOwner:owner,proofDigest:id(12),legacyCaptureDigest:id(13),genesisDigest:genesis.digest,legacyRevisionBase:1000,writerDirectoryDigest:cutoverDirectoryDigest(generation,owner,directory)};
  const config={mode:'production-two-system',generation,key,viewToken,endpoint:'https://script.google.com/macros/s/'+deploymentId+'/exec',directory,listenPort:40001,transportScope:scope,cutoverProof:proof,remoteTimeoutMs:90000};

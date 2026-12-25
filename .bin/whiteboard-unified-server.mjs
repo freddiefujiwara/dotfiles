@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Explicit staging-only unified delivery daemon. The legacy service remains
-// the default. Run from the reviewed repository checkout, not legacy setup.
+// Unified HTTP/SSE delivery daemon (production two-system and isolated tests).
+// Requires explicit private configuration; never starts the legacy service.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {randomUUID} from 'node:crypto';
+import {normalize} from '../prototype/whiteboard/normalize-board.mjs';
 import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
 import {openStageWriter} from '../prototype/whiteboard/durable-writer.mjs';
 import {openWitnessedWriter} from '../prototype/whiteboard/witnessed-writer.mjs';
@@ -22,22 +23,6 @@ const integer=v=>Number.isSafeInteger(v)&&v>=0;
 const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const safeError=error=>typeof error==='string'&&['busy','forbidden','generation mismatch','journal not initialized','snapshot conflict','operation id conflict','pending conflict','record conflict','history capacity','unified forbidden','journal commit unconfirmed','journal unavailable','projection receipt mismatch','projection challenge unconfirmed','projection challenge unavailable','projection challenge consume unconfirmed','projection attestation rejected','projection previous mismatch','writer already claimed','writer claim required'].includes(error)?error:'journal rejected';
 
-// Exact canonical shape used by the legacy distributor. No legacy service
-// import: importing it would start the old socket and read its real files.
-function normalize(s) {
-  if (!s || s.demo !== true || s.schema !== 1 || !Array.isArray(s.objects) || s.objects.length > 50) throw Error('invalid board');
-  const orientation = s.orientation;
-  if (orientation !== undefined && orientation !== 'landscape' && orientation !== 'portrait') throw Error('invalid orientation');
-  const seen = new Set();
-  return { schema: 1, demo: true, ...(orientation === undefined ? {} : { orientation }), objects: s.objects.map(o => {
-    if (!o || typeof o.id !== 'string' || !/^[\w-]{1,40}$/.test(o.id) || seen.has(o.id) || !['rect','text','line','image'].includes(o.type)) throw Error('invalid object');
-    seen.add(o.id);
-    const { id, type, x, y, w, h, color = '#214267', text = '', src } = o;
-    if ([x,y,w,h].some(n => typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 1800) || w <= 0 || h <= 0 || !/^#[0-9a-f]{6}$/i.test(color) || typeof text !== 'string' || text.length > 200) throw Error('invalid geometry');
-    if (type === 'image' && (typeof src !== 'string' || src.length > 120000 || !/^data:image\/(png|jpeg|webp);base64,[0-9A-Za-z+/]+=*$/.test(src))) throw Error('invalid image');
-    return { id, type, x, y, w, h, color, text, ...(type === 'image' ? { src } : {}) };
-  }) };
-}
 const model=createJournalModel(normalize);
 const witnessedMode=c=>['synthetic-witnessed','synthetic-witnessed-projection'].includes(c.mode);
 const projectionMode=c=>c.mode==='synthetic-witnessed-projection';
@@ -220,7 +205,6 @@ async function start(c,initialize,release){
  function closeSubscribers(){for(const client of clients)client.end();clients.clear();}
  const metadata=r=>({id:r.id,contentId:r.contentId,version:r.version,order:r.order,rev:String(r.order),inserted:r.inserted});
  const entry=r=>({...metadata(r),board:r.board});
- const pendingCount=()=>state().pending;
  function snapshot(s=state()){
   const head=s.head,records=head.state.records,latest=records.at(-1);
   return {ok:true,unified:true,generation:c.generation,seq:head.state.seq,digest:head.digest,latestId:latestId(head),
