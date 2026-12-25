@@ -1,9 +1,32 @@
-# Unified whiteboard delivery adapter — isolated staging
+# Unified whiteboard delivery adapter
 
-This is an executable HTTP/SSE delivery daemon, not a replacement for the
-default legacy service. It is not enabled by setup, and the legacy server
-source and files are not modified. Run it from a reviewed checkout only.
-No production endpoint or board is configured by default.
+The active production design is the explicit two-system distributor/GAS
+path described below. No production endpoint or board is configured by
+default. The legacy server is retained as a fenced compatibility/reference
+fixture for old migration, stage, and cross-repository tests; it is not an
+additional production writer. Never restart it against the unified data.
+Earlier isolated-stage and witness sections are retained as regression
+and migration documentation, not as production deployment requirements.
+
+Run the unified daemon from a full reviewed checkout. Its canonical board
+normalization is shared with the migration dry-run in
+`prototype/whiteboard/normalize-board.mjs`. Any future cross-repository
+sparse-checkout pin of this revision or later must include that module
+alongside the other `prototype/whiteboard/*.mjs` runtime dependencies.
+Historical pins of older commits do not need to change.
+
+Local tests (synthetic loopback only, no account required):
+
+```sh
+node --test .test/whiteboard-*_test.mjs
+python3 .test/whiteboard-server_test.py
+python3 .test/whiteboard-unified-server_test.py
+```
+
+The Python tests cover the retained legacy protocol and the unified
+distributor's authenticated HTTP/API, canonical projection, orientation,
+stable-ID edit, delete/tombstone, and durable restart. The ordinary
+repository test runner runs both.
 
 ## Canonical contract
 

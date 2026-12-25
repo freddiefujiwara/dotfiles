@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import {spawnSync} from 'node:child_process';
+import {normalize as daemonNormalize} from '../prototype/whiteboard/normalize-board.mjs';
 import {normalizeCutoverBoard as normalize,previewCutover,verifyCutover} from '../prototype/whiteboard/production-cutover-dry-run.mjs';
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex'),gen='a'.repeat(64),owner='00000000-0000-4000-8000-000000000001';
 const board=text=>normalize({schema:1,demo:true,objects:[{id:'text',type:'text',x:0,y:0,w:100,h:20,text}]});
@@ -70,10 +71,10 @@ test('image-rich history flags private-file or chunk-sealed bootstrap and reject
 });
 test('canonical board validator matches legacy and daemon exact normalized shape',()=>{
  const root=new URL('../.bin/',import.meta.url);
- const legacy=fs.readFileSync(new URL('whiteboard-server.mjs',root),'utf8'),unified=fs.readFileSync(new URL('whiteboard-unified-server.mjs',root),'utf8');
+ const legacy=fs.readFileSync(new URL('whiteboard-server.mjs',root),'utf8');
  const a=legacy.slice(legacy.indexOf('function validate(s)'),legacy.indexOf('\nconst clients',legacy.indexOf('function validate(s)')));
- const b=unified.slice(unified.indexOf('function normalize(s)'),unified.indexOf('\nconst model=createJournalModel(normalize);'));
- const v=vm.runInNewContext(a+'\nvalidate'),n=vm.runInNewContext(b+'\nnormalize');
+ const v=vm.runInNewContext(a+'\nvalidate'),n=daemonNormalize;
+ assert.equal(normalize,daemonNormalize);
  const fixture={schema:1,demo:true,orientation:'portrait',objects:[{id:'a',type:'text',x:1,y:2,w:3,h:4,text:'hello'},{id:'b',type:'image',x:1,y:2,w:3,h:4,src:'data:image/png;base64,AA=='},{id:'c',type:'line',x:1,y:2,w:3,h:4}]};
  for(const x of [fixture,{...fixture,orientation:'landscape'}, {...fixture,orientation:undefined}])assert.equal(JSON.stringify(normalize(x)),JSON.stringify(v(x))),assert.equal(JSON.stringify(normalize(x)),JSON.stringify(n(x)));
  for(const x of [null,{...fixture,demo:false},{...fixture,orientation:'invalid'},{...fixture,objects:[fixture.objects[0],fixture.objects[0]]},{...fixture,objects:[{...fixture.objects[0],w:0}]},{...fixture,objects:[{...fixture.objects[1],src:'invalid'}]}])
