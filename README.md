@@ -143,3 +143,31 @@ This uses `bats`. You need to install it first.
 
 - This repo is for personal use, but you can read it as an example.
 - Please check the files before you run `setup.sh`.
+
+### Whiteboard unified-record migration: phase 1 shadow checks
+
+`node --test .test/whiteboard-shadow_test.mjs` runs the isolated, synthetic
+legacy snapshot checks. `.bin/whiteboard-shadow.mjs` is a pure library, not a
+migration command and not used by the running server. It has no filesystem,
+network, credential, or write access. Its input consists of the legacy raw
+`{rev,board}` (or null), fully normalized archived `{id,rev,contentId?,board,inserted?}`
+records in existing order, complete tombstone generation map, and persisted
+history-outbox jobs. `complete:true` is an explicit assertion by the future
+snapshot collector, **not** proof of a consistent production snapshot; an
+ordinary history_list response cannot supply all tombstones. Board shape must
+be validated upstream by the existing canonical board validator before hashing.
+
+The output contains only record metadata and diagnostics; it does not serialize
+board contents or tombstone generation values. Existing stable IDs, original
+archive revisions, and order are preserved. An edited archive under the raw
+live hash is the canonical record, not an extra slide. Matching another record's
+content digest alone does not identify a stable ID.
+
+The shadow is deliberately not ready if a raw board requires admission,
+history is full, raw is tombstoned, a collision/invalid record is found, or
+pending writes exist. A virtual live record or a suggested previous ID is only
+a preview; no file, tombstone, current pointer, history entry, or queue is
+modified. No history is evicted by these checks. Ordinary publishing retains
+its existing behavior. A later migration must obtain a consistent, complete
+snapshot and resolve every diagnostic before switching write authority. These
+tests do not establish production data readiness or enable a new API.
