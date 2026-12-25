@@ -64,8 +64,9 @@ const separate=(a,b)=>a!==b&&!a.startsWith(b+path.sep)&&!b.startsWith(a+path.sep
 const uniqueList=(a,validate)=>Array.isArray(a)&&a.length>0&&a.every(validate)&&new Set(a).size===a.length;
 
 export function verifyCutover(input={}){
- checkMode(input?.mode);if(!exact(input,['mode','snapshot','repeatedSnapshot','target','fence','anchor','externalCheckpoint','distributorCheckpoint']))reject('invalid proof input');
- const {snapshot,repeatedSnapshot,target,fence,anchor,externalCheckpoint,distributorCheckpoint}=input;
+ checkMode(input?.mode);const two=input.policy==='two-system-async';
+ if(!exact(input,['mode','snapshot','repeatedSnapshot','target','fence','anchor',...(two?['policy','gasCheckpoint']:['externalCheckpoint']),'distributorCheckpoint']))reject('invalid proof input');
+ const {snapshot,repeatedSnapshot,target,fence,anchor,externalCheckpoint,gasCheckpoint,distributorCheckpoint}=input;
  const first=inspect(snapshot),second=inspect(repeatedSnapshot);
  if(first.report.captureDigest!==second.report.captureDigest||!same(first.genesis,second.genesis))reject('legacy captures differ');
  const g=first.report.generation;
@@ -81,9 +82,9 @@ export function verifyCutover(input={}){
    anchor.deploymentId!==target.deploymentId||anchor.captureDigest!==first.report.captureDigest||anchor.seq!==0||anchor.digest!==first.report.genesisDigest)reject('synthetic checkpoint mismatch');
  const checkpoint={generation:g,owner:target.owner,seq:0,digest:first.report.genesisDigest};
  const matches=x=>exact(x,checkpointFields)&&checkpointFields.every(k=>x[k]===checkpoint[k]);
- if(!matches(externalCheckpoint)||!matches(distributorCheckpoint))reject('independent checkpoint mismatch');
+ if(!matches(two?gasCheckpoint:externalCheckpoint)||!matches(distributorCheckpoint))reject(two?'two-system checkpoint mismatch':'independent checkpoint mismatch');
  if(!first.report.size.storageFits)reject('genesis exceeds manifest capacity');
  if(!first.report.compatibilityRevisionAvailable)reject('no compatibility revision available');
- return {...first.report,phase:'fenced',proposedPhase:'active',syntheticProofConsistent:true,checkpoint,proofDigest:hash({target,fence,anchor,externalCheckpoint,distributorCheckpoint}),
-  productionPrerequisites:['verify real legacy stop and ingress fence under writer locks','verify real private storage ownership and exclusive remote claim','verify external high-water checkpoint independently','operator-approved bootstrap transport and production rollout']};
+ return {...first.report,phase:'fenced',proposedPhase:'active',syntheticProofConsistent:true,checkpoint,...(two?{policy:input.policy}:{}),proofDigest:hash({target,fence,anchor,...(two?{policy:input.policy,gasCheckpoint}:{externalCheckpoint}),distributorCheckpoint}),
+  productionPrerequisites:['verify real legacy stop and ingress fence under writer locks','verify real private storage ownership and exclusive remote claim',two?'verify GAS and distributor genesis equality; accept unreplicated disk loss risk':'verify external high-water checkpoint independently','operator-approved bootstrap transport and production rollout']};
 }

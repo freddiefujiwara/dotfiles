@@ -92,3 +92,15 @@ test('CLI requires explicit private synthetic file and never changes it',t=>{
  fs.chmodSync(file,0o600);fs.writeFileSync(file,JSON.stringify({mode,snapshot:snapshot({complete:false})}));const badCapture=run('--preview',file);assert.equal(badCapture.status,1);assert.equal(badCapture.stderr,'synthetic cutover dry-run refused: invalid_migration_snapshot\n');
  fs.writeFileSync(file,JSON.stringify({...input(),mode:'production'}));const rejected=run('--verify',file);assert.equal(rejected.status,1);assert.equal(rejected.stdout,'');assert.equal(rejected.stderr,'synthetic cutover dry-run refused: synthetic rehearsal required\n');
 });
+
+test('explicit two-system proof compares GAS and distributor; no fabricated third checkpoint',()=>{
+ const {externalCheckpoint,...f}=input(),two={...f,policy:'two-system-async',gasCheckpoint:externalCheckpoint};
+ const ready=verifyCutover(two);assert.equal(ready.policy,two.policy);assert.equal(ready.activationAllowed,false);assert.equal(ready.syntheticProofConsistent,true);
+ assert.notEqual(ready.proofDigest,verifyCutover(input()).proofDigest);
+ assert.ok(ready.productionPrerequisites.some(x=>x.includes('unreplicated disk loss risk')));
+ assert.throws(()=>verifyCutover({...two,externalCheckpoint}),/invalid proof input/);
+ assert.throws(()=>verifyCutover({...two,policy:'wrong'}),/invalid proof input/);
+ assert.throws(()=>verifyCutover({...two,gasCheckpoint:{...externalCheckpoint,seq:1}}),/two-system checkpoint mismatch/);
+ assert.throws(()=>verifyCutover({...two,distributorCheckpoint:null}),/two-system checkpoint mismatch/);
+ assert.throws(()=>verifyCutover({...two,mode:'production'}),/synthetic rehearsal/);
+});

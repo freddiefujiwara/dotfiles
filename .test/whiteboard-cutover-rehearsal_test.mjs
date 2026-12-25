@@ -26,3 +26,21 @@ test('strict proof config and all management fields reject stale, incomplete or 
  for(const field of ['externalCheckpoint','distributorCheckpoint'])for(const patch of [null,{generation:id(9)},{owner:'wrong'},{seq:1},{digest:id(9)},{extra:true}])
   assert.throws(()=>verify({...response,[field]:patch===null?null:{...checkpoint,...patch}}),/checkpoint refused/);
 });
+
+test('two-system proof cannot downgrade, mix checkpoint or swap scope',()=>{
+ const policy='two-system-async',scope=id(55),p={...proof,policy,scope};
+ const {externalCheckpoint,...base}=response,r={...base,policy,scope,gasCheckpoint:externalCheckpoint};
+ assert.equal(validCutoverProofConfig(p),true);assert.equal(verify(r,p).genesisDigest,proof.genesisDigest);
+ assert.equal(validCutoverProofConfig({...p,scope:'wrong'}),false);
+ for(const mismatch of [{...r,scope:id(20)},{...r,policy:'wrong'},{...r,externalCheckpoint},{...r,gasCheckpoint:null},{...r,distributorCheckpoint:null}])assert.throws(()=>verify(mismatch,p));
+ assert.throws(()=>verify(r,proof));assert.throws(()=>verify(response,p));
+});
+
+test('production target proof pins the exact deployment and project without accepting stage assertions',()=>{
+ const p={...proof,policy:'two-system-async',scope:id(51),scriptId:'synthetic-stage',deploymentId:'synthetic-deployment'};
+ const {externalCheckpoint,...base}=response,r={...base,mode:'production-two-system',policy:p.policy,scope:p.scope,scriptId:p.scriptId,deploymentId:p.deploymentId,gasCheckpoint:externalCheckpoint};
+ assert.equal(validCutoverProofConfig(p),true);assert.equal(verify(r,p).genesisDigest,proof.genesisDigest);
+ for(const bad of [{...p,scriptId:'bad'},{...p,deploymentId:'bad'}])assert.equal(validCutoverProofConfig(bad),false);
+ for(const bad of [{...r,scriptId:'other-script'},{...r,deploymentId:'other-deployment'},{...r,mode:'staging-cutover-rehearsal'}])assert.throws(()=>verify(bad,p));
+ const {scriptId,deploymentId,...ordinary}=p;assert.throws(()=>verify(r,ordinary));
+});

@@ -48,7 +48,7 @@ const hash=b=>createHash('sha256').update(JSON.stringify(b)).digest('hex');
 // from a caller-specified checkout, with synthetic services and loopback HTTP.
 const gasDirectory=process.env.WHITEBOARD_GAS_ADAPTER_CHECKOUT;
 assert.ok(gasDirectory,'WHITEBOARD_GAS_ADAPTER_CHECKOUT is required');
-const expectedSources={'Code.js':'0090213a023a99e8051d4cd1c1b0c448ae50ba2040d57ec8ebf7cc75a85cffc0','UnifiedJournal.js':'4b24d476fc6e3492fc79e4d2bb7c41f2a2c83b60d54cf3a4fdf738f5a75aedb1','UnifiedAdapter.js':'b9a390be01aaaa2afeeff4ef0591821b36958cf0a17ac9d7ffa59ad2dc7583d7','JwtLibrary.js':'80ec32b73496d51270251f8d108d970b985200747d77a055218b76a19f75d71b'};
+const expectedSources={'Code.js':'cc92a392caefb34df9aae20b43e104dbbe9a202f7cbcde8aa6444042c0c321b2','UnifiedJournal.js':'c80c66fe7db0de812dcafedd4e10ae9a646b5da28b249c933fe2c105ad409a34','UnifiedAdapter.js':'077e99e54fc9aaccf6552f697282ecfa346c9483f0100134439e358a396de00c','JwtLibrary.js':'80ec32b73496d51270251f8d108d970b985200747d77a055218b76a19f75d71b'};
 const sources=Object.entries(expectedSources).map(([name,digest])=>{
  const bytes=fs.readFileSync(path.join(gasDirectory,name));
  assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,'unexpected GAS source; refuse to execute');
@@ -75,7 +75,7 @@ function gasFixture(options={}){
  }});
  let held=false;
  const context=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},
-  ScriptApp:{getScriptId:()=>fault.project??stage},DriveApp:{Access:{PRIVATE:'PRIVATE'},getFolderById:id=>{calls.folderReads++;assert.equal(id,folderId);return folder;},getFileById:id=>files.get(id)},
+  ScriptApp:{getScriptId:()=>fault.project??stage,getService:()=>({getUrl:()=>fault.deploymentUrl??'https://script.google.com/macros/s/synthetic-deployment/exec'})},DriveApp:{Access:{PRIVATE:'PRIVATE'},getFolderById:id=>{calls.folderReads++;assert.equal(id,folderId);return folder;},getFileById:id=>files.get(id)},
   Utilities:{getUuid:randomUUID,base64DecodeWebSafe:s=>[...Buffer.from(s,'base64url')].map(x=>x>127?x-256:x),base64EncodeWebSafe:bytes=>Buffer.from(bytes.map(x=>x&255)).toString('base64url'),DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},
   LockService:{getScriptLock:()=>{let own=false;return {tryLock:()=>{fault.beforeLock?.();if(fault.busy||held)return false;held=own=true;return true;},hasLock:()=>own,releaseLock:()=>{assert.equal(own,true);held=own=false;calls.released++;}};}}});
  for(const s of sources)new vm.Script(s.source,{filename:process.cwd()+'/'+s.name}).runInContext(context);
@@ -118,7 +118,7 @@ async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={}
  const url='http://127.0.0.1:'+listenPort;
  const body={mode:'synthetic-local',generation,key,viewToken,endpoint:gas.url,directory,listenPort,bootstrap:snapshot,...configPatch,...configFactory?.(directory)};
  const http=(payload)=>localFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(r=>r.json());
- const api=(action,extra={})=>http({action,token:viewToken,...(['synthetic-witnessed','synthetic-witnessed-projection'].includes(body.mode)?{generation}:{}),...extra});
+ const api=(action,extra={})=>http({action,token:viewToken,...(['synthetic-witnessed','synthetic-witnessed-projection'].includes(body.mode)||body.cutoverProof?.policy==='two-system-async'?{generation}:{}),...extra});
  function launch({bootstrap=true,initialize=bootstrap,release=false,overrides={},extraEnv={}}={}){
   const config={...body,...overrides};if(!bootstrap)delete config.bootstrap;
   fs.writeFileSync(configPath,JSON.stringify(config),{mode:0o600});
@@ -460,4 +460,134 @@ test('projection daemon rejects ordinary synthetic GAS endpoint before local or 
  assert.deepEqual(f.gas.gas.values,before);assert.equal(f.gas.gas.calls.allocated,0);
  assert.equal(fs.existsSync(path.join(f.directory,'owner.json')),false);assert.equal(fs.existsSync(path.join(f.directory,'manifest.json')),false);
  assert.equal(a.status().rows,0);
+});
+
+test('two-system abrupt stop: process lock releases and GAS FIFO is restored automatically',async t=>{
+ const f=await fixture(t),gas=f.gas.gas;
+ const child=f.launch();await f.ready();
+ const first=await apply(f,genesis,publish(genesis,1,'before power loss'));
+ await eventually(()=>f.readDisk().ackedSeq===1,'initial projection');
+ // Probe a duplicate live writer: the persistent inode is held by the first process.
+ const configPath=path.join(f.directory,'duplicate-config.json');
+ const {bootstrap,...copy}=f.config;fs.writeFileSync(configPath,JSON.stringify({...copy,listenPort:await freePort()}),{mode:0o600});
+ const second=spawn(process.execPath,[serverFile,configPath],{env:{PATH:process.env.PATH,HOME:f.directory,WHITEBOARD_UNIFIED_TEST:'1'},stdio:['ignore','ignore','ignore']});
+ const [duplicateCode]=await once(second,'exit');assert.notEqual(duplicateCode,0);
+ const exited=once(child,'exit');child.kill('SIGKILL');const [,signal]=await exited;assert.equal(signal,'SIGKILL');
+ const r=gas.post('journal_read');const op=publish(first,2,'while distributor down');
+ assert.equal(gas.post('journal_pending_accept',{op,expectedRevision:r.revision},{token}).ok,true);
+ assert.equal(fs.existsSync(path.join(f.directory,'writer.lock')),true);
+ f.launch({bootstrap:false});await f.ready();
+ await eventually(()=>f.readDisk().ackedSeq===2&&gas.post('journal_read').pendingCount===0,'recovery from abrupt stop');
+ const final=result(model.apply(first,op));assert.deepEqual(gas.post('journal_read').confirmed,final);
+ assert.deepEqual((await f.api('history_list')).orderedIds,[id(1),id(2)]);
+ assert.equal((await f.api('read_view')).latestId,id(2));
+});
+
+
+test('two-system abrupt stop: local pending operation survives while GAS is unavailable',async t=>{
+ const f=await fixture(t),gas=f.gas.gas;const child=f.launch();await f.ready();
+ gas.fault.busy=true;
+ const first=await apply(f,genesis,publish(genesis,1,'local durable but not synced'));
+ assert.equal(f.readDisk().ackedSeq,0);
+ await eventually(()=>f.gas.state.requests.some(r=>r.action==='journal_project'),'projection attempted');
+ const exited=once(child,'exit');child.kill('SIGKILL');await exited;
+ gas.fault.busy=false;assert.deepEqual(gas.post('journal_read').confirmed,genesis);
+ f.launch({bootstrap:false});await f.ready();
+ await eventually(()=>f.readDisk().ackedSeq===1,'durable local queue replay');
+ assert.deepEqual(gas.post('journal_read').confirmed,first);
+ assert.deepEqual((await f.api('history_list')).orderedIds,[id(1)]);
+});
+
+test('two-system conflict: actual GAS retains offline draft without overwriting committed local history',async t=>{
+ const f=await fixture(t),gas=f.gas.gas;f.launch();await f.ready();
+ f.gas.state.hold=true;
+ const first=await apply(f,genesis,publish(genesis,1,'local unprojected'));
+ await eventually(()=>f.gas.state.requests.some(r=>r.action==='journal_project'),'projection held');
+ const r=gas.post('journal_read');const op=publish(genesis,2,'stale fallback');
+ assert.equal(gas.post('journal_pending_accept',{op,expectedRevision:r.revision},{token}).ok,true);
+ f.gas.release();await eventually(()=>f.readDisk().ackedSeq===1,'local commit projected');
+ await eventually(async()=> (await f.api('read_view')).blocked==='pending conflict','conflict visible');
+ const remote=gas.post('journal_read');assert.deepEqual(remote.confirmed,first);assert.deepEqual(remote.pending,[op]);
+ checkError(await f.api('journal_apply',{op:publish(first,3,'would hide conflict')}));
+ assert.deepEqual((await f.api('history_list')).orderedIds,[id(1)]);
+});
+
+test('two-system admission: same GAS/distributor genesis, exact policy and scope, frozen old writes, no third service',async t=>{
+ const f=await fixture(t,{directoryPrefix:'whiteboard-unified-cutover-rehearsal-',envPatch:{WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL:'1'}}),g=f.gas.gas;
+ const owner=ownerId,scope=id(8000),b=normalize(board('legacy figure preserves ID'));
+ const boot={generation,records:[{id:id(10),contentId:hash(b),version:1,order:10,inserted:false,board:b}],tombstones:[{id:id(999),kind:'legacy',marker:'old deletion'}],complete:true};
+ const canonical=model.initialize(boot).envelope,legacyCaptureDigest=hash({synthetic:true}),capture={complete:true,legacyDigest:legacyCaptureDigest,canonicalDigest:canonical.digest};
+ const checkpoint={generation,owner,seq:0,digest:canonical.digest};
+ const p={policy:'two-system-async',scope,generation,owner,legacyRevisionBase:1000,stableIdAware:true,writerDirectoryDigest:cutoverDirectoryDigest(generation,owner,f.directory),captures:[capture,structuredClone(capture)],gasCheckpoint:checkpoint,distributorCheckpoint:structuredClone(checkpoint),queues:{inFlight:0,legacyOutbox:0,gasPending:0,deviceDrafts:0,unifiedPending:0},
+  ...Object.fromEntries(['privateStorage','separateStorage','separateKey','legacyIngressClosed','legacyWriterStopped','mutationFenceInstalled','oldDeploymentsFenced','completeTombstones','completeQueues','completeDeviceDrafts'].map(k=>[k,true]))};
+ const proof={policy:p.policy,scope,expectedOwner:owner,proofDigest:hash(p),legacyCaptureDigest,genesisDigest:canonical.digest,legacyRevisionBase:1000,writerDirectoryDigest:p.writerDirectoryDigest};
+ g.values.TRANSPORT_SCOPE=scope;g.values.UNIFIED_CUTOVER_REHEARSAL='true';g.values[cutoverProof]=JSON.stringify(p);
+ Object.assign(f.config,{mode:'synthetic-cutover-rehearsal',cutoverProof:proof,bootstrap:boot,transportScope:scope});
+ const read=()=>g.post('journal_cutover_read',{owner});
+ const mode=()=>g.post('transport_mode',{}, {token});
+ const transition=(expectedPhase,targetPhase)=>g.post('journal_cutover_transition',{owner,expectedPhase,targetPhase,expectedProofDigest:proof.proofDigest});
+ const failStart=async options=>{const proc=f.launch(options),[code]=await once(proc,'exit');assert.notEqual(code,0,f.logs());await assert.rejects(f.api('read_view'));};
+ // Wrong scope, mixed checkpoint contracts, missing old-deployment fence, or mismatched captures cannot claim.
+ for(const broken of [{...p,scope:id(44)},{...p,gasCheckpoint:{...checkpoint,digest:id(33)}},{...p,externalCheckpoint:checkpoint},{...p,oldDeploymentsFenced:false},{...p,captures:[capture,{...capture,legacyDigest:id(21)}]}]){
+  g.values[cutoverProof]=JSON.stringify(broken);assert.equal(g.claim(owner).ok,false);assert.equal(mode().mode,'frozen');
+ }
+ g.values[cutoverProof]=JSON.stringify(p);assert.equal(g.claim(owner).ok,true);assert.equal(read().policy,p.policy);assert.equal(Object.hasOwn(read(),'externalCheckpoint'),false);assert.equal(mode().mode,'frozen');
+ assert.equal(transition('legacy','prepared').phase,'prepared');assert.equal(transition('prepared','fenced').phase,'fenced');
+ await failStart({overrides:{transportScope:id(9999)}});
+ const {policy,scope:scoped,...oldProof}=proof;await failStart({overrides:{cutoverProof:oldProof}});
+ await failStart({overrides:{mode:'production'}});
+ const prep=f.launch(),[prepared]=await once(prep,'exit');assert.equal(prepared,0,f.logs());await assert.rejects(f.api('read_view'));
+ assert.deepEqual(g.post('journal_read',{owner}).confirmed,canonical);assert.equal(mode().mode,'frozen');await failStart({bootstrap:false});
+ assert.equal(g.post('write_view',{board:b},{token}).error,'legacy writer fenced');
+ assert.equal(transition('fenced','active').phase,'active');assert.deepEqual(mode(),{ok:true,mode:'unified',generation,scope});
+ const proc=f.launch({bootstrap:false});await f.ready();assert.deepEqual(await f.http({action:'transport_mode',token}),{ok:true,mode:'unified',generation,scope});
+ assert.equal((await f.api('read_view')).id,id(10));assert.equal((await f.http({action:'read_view',token})).ok,false);
+ const one=await apply(f,canonical,publish(canonical,11,'normal new figure'));await eventually(()=>f.readDisk().ackedSeq===1,'GAS synced normal figure');
+ const dead=once(proc,'exit');proc.kill('SIGKILL');await dead;
+ const r=g.post('journal_read',{owner});const op=publish(one,12,'outage figure');assert.equal(g.post('journal_pending_accept',{op,expectedRevision:r.revision},{token}).ok,true);
+ f.launch({bootstrap:false});await f.ready();await eventually(()=>f.readDisk().ackedSeq===2&&g.post('journal_read',{owner}).pendingCount===0,'automatic reboot recovery');
+ const final=result(model.apply(one,op));assert.deepEqual(g.post('journal_read',{owner}).confirmed,final);assert.deepEqual((await f.api('history_list')).orderedIds,[id(10),id(11),id(12)]);assert.deepEqual(final.state.tombstones,boot.tombstones);
+ assert.ok(f.gas.state.requests.every(r=>!r.attestation&&!r.action.includes('witness')&&!r.action.includes('challenge')));
+});
+
+test('production-target mode in synthetic VM: exact project/deployment, frozen legacy, two-system recovery',async t=>{
+ const f=await fixture(t,{directoryPrefix:'whiteboard-unified-cutover-rehearsal-',envPatch:{WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL:'1'}}),g=f.gas.gas;
+ const owner=ownerId,scope=id(8000),scriptId=stage,deploymentId='synthetic-deployment',b=normalize(board('legacy figure preserves ID'));
+ const boot={generation,records:[{id:id(10),contentId:hash(b),version:1,order:10,inserted:false,board:b}],tombstones:[{id:id(999),kind:'legacy',marker:'old deletion'}],complete:true};
+ const canonical=model.initialize(boot).envelope,legacyCaptureDigest=hash({synthetic:true}),capture={complete:true,legacyDigest:legacyCaptureDigest,canonicalDigest:canonical.digest};
+ const checkpoint={generation,owner,seq:0,digest:canonical.digest};
+ const p={policy:'two-system-async',scope,scriptId,deploymentId,generation,owner,legacyRevisionBase:1000,stableIdAware:true,writerDirectoryDigest:cutoverDirectoryDigest(generation,owner,f.directory),captures:[capture,structuredClone(capture)],gasCheckpoint:checkpoint,distributorCheckpoint:structuredClone(checkpoint),queues:{inFlight:0,legacyOutbox:0,gasPending:0,deviceDrafts:0,unifiedPending:0},
+  ...Object.fromEntries(['privateStorage','separateStorage','separateKey','legacyIngressClosed','legacyWriterStopped','mutationFenceInstalled','oldDeploymentsFenced','completeTombstones','completeQueues','completeDeviceDrafts'].map(k=>[k,true]))};
+ const proof={policy:p.policy,scope,scriptId,deploymentId,expectedOwner:owner,proofDigest:hash(p),legacyCaptureDigest,genesisDigest:canonical.digest,legacyRevisionBase:1000,writerDirectoryDigest:p.writerDirectoryDigest};
+ g.values.TRANSPORT_SCOPE=scope;delete g.values.UNIFIED_JOURNAL_STAGING_SCRIPT_ID;g.values.UNIFIED_JOURNAL_ENV='production';g.values.UNIFIED_TWO_SYSTEM_PRODUCTION='true';g.values.UNIFIED_TWO_SYSTEM_SCRIPT_ID=scriptId;g.values.UNIFIED_TWO_SYSTEM_DEPLOYMENT_ID=deploymentId;g.values[cutoverProof]=JSON.stringify(p);
+ Object.assign(f.config,{mode:'synthetic-production-two-system',cutoverProof:proof,bootstrap:boot,transportScope:scope});
+ const read=()=>g.post('journal_cutover_read',{owner});
+ const mode=()=>g.post('transport_mode',{}, {token});
+ const transition=(expectedPhase,targetPhase)=>g.post('journal_cutover_transition',{owner,expectedPhase,targetPhase,expectedProofDigest:proof.proofDigest});
+ const failStart=async options=>{const proc=f.launch(options),[code]=await once(proc,'exit');assert.notEqual(code,0,f.logs());await assert.rejects(f.api('read_view'));};
+ // Wrong scope, mixed checkpoint contracts, missing old-deployment fence, or mismatched captures cannot claim.
+ for(const broken of [{...p,scriptId:'wrong-script'},{...p,deploymentId:'wrong-deployment'},{...p,scope:id(44)},{...p,gasCheckpoint:{...checkpoint,digest:id(33)}},{...p,externalCheckpoint:checkpoint},{...p,oldDeploymentsFenced:false},{...p,captures:[capture,{...capture,legacyDigest:id(21)}]}]){
+  g.values[cutoverProof]=JSON.stringify(broken);assert.equal(g.claim(owner).ok,false);assert.equal(mode().mode,'frozen');
+ }
+ g.values[cutoverProof]=JSON.stringify(p);
+ for(const key of ['UNIFIED_TWO_SYSTEM_PRODUCTION','UNIFIED_TWO_SYSTEM_SCRIPT_ID','UNIFIED_TWO_SYSTEM_DEPLOYMENT_ID']){const val=g.values[key];g.values[key]='wrong';assert.equal(g.claim(owner).ok,false);assert.equal(mode().mode,'frozen');g.values[key]=val;}
+ g.fault.deploymentUrl='https://script.google.com/macros/s/other-deployment/exec';assert.equal(g.claim(owner).ok,false);assert.equal(mode().mode,'frozen');delete g.fault.deploymentUrl;
+ g.values.UNIFIED_PRODUCTION_GATE='true';assert.equal(g.claim(owner).ok,false);delete g.values.UNIFIED_PRODUCTION_GATE;
+ assert.equal(g.claim(owner).ok,true);assert.equal(read().policy,p.policy);assert.equal(Object.hasOwn(read(),'externalCheckpoint'),false);assert.equal(mode().mode,'frozen');
+ assert.equal(transition('legacy','prepared').phase,'prepared');assert.equal(transition('prepared','fenced').phase,'fenced');
+ await failStart({overrides:{transportScope:id(9999)}});
+ const {policy,scope:scoped,scriptId:oldScript,deploymentId:oldDeployment,...oldProof}=proof;await failStart({overrides:{cutoverProof:oldProof}});
+ await failStart({overrides:{mode:'production'}});await failStart({overrides:{mode:'production-two-system'}});await failStart({overrides:{mode:'synthetic-cutover-rehearsal'}});await failStart({overrides:{cutoverProof:{...proof,deploymentId:'other-deployment'}}});
+ const prep=f.launch(),[prepared]=await once(prep,'exit');assert.equal(prepared,0,f.logs());await assert.rejects(f.api('read_view'));
+ assert.deepEqual(g.post('journal_read',{owner}).confirmed,canonical);assert.equal(mode().mode,'frozen');await failStart({bootstrap:false});
+ assert.equal(g.post('write_view',{board:b},{token}).error,'legacy writer fenced');
+ assert.equal(transition('fenced','active').phase,'active');assert.deepEqual(mode(),{ok:true,mode:'unified',generation,scope});
+ const proc=f.launch({bootstrap:false});await f.ready();assert.deepEqual(await f.http({action:'transport_mode',token}),{ok:true,mode:'unified',generation,scope});
+ assert.equal((await f.api('read_view')).id,id(10));assert.equal((await f.http({action:'read_view',token})).ok,false);
+ const one=await apply(f,canonical,publish(canonical,11,'normal new figure'));await eventually(()=>f.readDisk().ackedSeq===1,'GAS synced normal figure');
+ const dead=once(proc,'exit');proc.kill('SIGKILL');await dead;
+ const r=g.post('journal_read',{owner});assert.equal(r.mode,'production-two-system');assert.equal(g.post('journal_pending_read',{}, {token}).mode,'unified');const op=publish(one,12,'outage figure');assert.equal(g.post('journal_pending_accept',{op,expectedRevision:r.revision},{token}).ok,true);
+ f.launch({bootstrap:false});await f.ready();await eventually(()=>f.readDisk().ackedSeq===2&&g.post('journal_read',{owner}).pendingCount===0,'automatic reboot recovery');
+ const final=result(model.apply(one,op));assert.deepEqual(g.post('journal_read',{owner}).confirmed,final);assert.deepEqual((await f.api('history_list')).orderedIds,[id(10),id(11),id(12)]);assert.deepEqual(final.state.tombstones,boot.tombstones);
+ assert.ok(f.gas.state.requests.every(r=>!r.attestation&&!r.action.includes('witness')&&!r.action.includes('challenge')));
 });
