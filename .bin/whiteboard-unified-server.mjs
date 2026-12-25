@@ -8,6 +8,8 @@ import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
 import {openStageWriter} from '../prototype/whiteboard/durable-writer.mjs';
+import {openWitnessedWriter} from '../prototype/whiteboard/witnessed-writer.mjs';
+import {createWitnessClient} from '../prototype/whiteboard/production-witness.mjs';
 import {planBootstrap,importBootstrap} from '../prototype/whiteboard/chunked-bootstrap.mjs';
 import {validCutoverProofConfig,verifyCutoverRehearsal,cutoverDirectoryDigest} from '../prototype/whiteboard/cutover-rehearsal-admission.mjs';
 import {transportMode,validTransportScope} from './whiteboard-transport-contract.mjs';
@@ -18,7 +20,7 @@ const privateSecret=s=>typeof s==='string'&&s.length>=32;
 const exact=(o,keys)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).length===keys.length&&keys.every(k=>Object.hasOwn(o,k));
 const integer=v=>Number.isSafeInteger(v)&&v>=0;
 const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-const safeError=error=>typeof error==='string'&&['busy','forbidden','generation mismatch','journal not initialized','snapshot conflict','operation id conflict','pending conflict','record conflict','history capacity','unified forbidden','journal commit unconfirmed','journal unavailable','projection receipt mismatch','writer already claimed','writer claim required'].includes(error)?error:'journal rejected';
+const safeError=error=>typeof error==='string'&&['busy','forbidden','generation mismatch','journal not initialized','snapshot conflict','operation id conflict','pending conflict','record conflict','history capacity','unified forbidden','journal commit unconfirmed','journal unavailable','projection receipt mismatch','projection challenge unconfirmed','projection challenge unavailable','projection challenge consume unconfirmed','projection attestation rejected','projection previous mismatch','writer already claimed','writer claim required'].includes(error)?error:'journal rejected';
 
 // Exact canonical shape used by the legacy distributor. No legacy service
 // import: importing it would start the old socket and read its real files.
@@ -37,26 +39,38 @@ function normalize(s) {
   }) };
 }
 const model=createJournalModel(normalize);
-const remoteMode=c=>c.mode==='synthetic-cutover-rehearsal'?'staging-cutover-rehearsal':'staging-isolated';
+const witnessedMode=c=>['synthetic-witnessed','synthetic-witnessed-projection'].includes(c.mode);
+const projectionMode=c=>c.mode==='synthetic-witnessed-projection';
+const remoteMode=c=>projectionMode(c)?'staging-synthetic-witnessed':c.mode==='synthetic-cutover-rehearsal'?'staging-cutover-rehearsal':'staging-isolated';
 const required=['mode','generation','key','viewToken','endpoint','directory','listenPort'];
 function loadConfig(file){
  const real=fs.realpathSync(file),stat=fs.statSync(real);
  if(real!==path.resolve(file)||!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077)!==0)throw Error('private configuration file required');
  const c=JSON.parse(fs.readFileSync(real,'utf8'));
- const rehearsal=c.mode==='synthetic-cutover-rehearsal';
- if(!exact(c,[...required,...['bootstrap','remoteTimeoutMs','transportScope'].filter(k=>Object.hasOwn(c,k)),...(rehearsal?['cutoverProof']:[])])||
+ const rehearsal=c.mode==='synthetic-cutover-rehearsal',witnessed=witnessedMode(c);
+ if(!exact(c,[...required,...['bootstrap','remoteTimeoutMs','transportScope'].filter(k=>Object.hasOwn(c,k)),...(rehearsal?['cutoverProof']:[]),...(witnessed?['witness','witnessIdentity','witnessGenesis']:[])])||
     !idOK(c.generation)||!privateSecret(c.key)||!privateSecret(c.viewToken)||c.key===c.viewToken||
     !integer(c.listenPort)||c.listenPort>65535||typeof c.directory!=='string'||Object.hasOwn(c,'transportScope')&&!validTransportScope(c.transportScope))throw Error('invalid unified configuration');
  const url=new URL(c.endpoint);
  const loopback=process.env.WHITEBOARD_UNIFIED_TEST==='1'&&url.protocol==='http:'&&url.hostname==='127.0.0.1';
  const local=c.mode==='synthetic-local'&&loopback;
+ const wi=c.witnessIdentity;
+ const gated=witnessed&&loopback&&process.env.WHITEBOARD_UNIFIED_WITNESS_TEST==='1'&&
+  exact(wi,['scope','generation','owner','hostDigest','writerDirectoryDigest','proofDigest'])&&wi.scope===c.transportScope&&idOK(wi.scope)&&wi.generation===c.generation&&
+  typeof wi.owner==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(wi.owner)&&
+  ['hostDigest','writerDirectoryDigest','proofDigest'].every(k=>idOK(wi[k]))&&idOK(c.witnessGenesis)&&
+  exact(c.witness,['mode','endpoint','jwk','keyId','clientToken'])&&c.witness.mode==='synthetic-witness';
+ if(gated){createWitnessClient(c.witness);if(new URL(c.witness.endpoint).origin===url.origin)throw Error('independent witness endpoint required');}
  const cutover=rehearsal&&loopback&&process.env.WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL==='1'&&validCutoverProofConfig(c.cutoverProof);
  const stage=c.mode==='staging-isolated'&&url.protocol==='https:'&&url.hostname==='script.google.com'&&/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url.pathname)&&c.listenPort>=1024;
- if((!local&&!stage&&!cutover)||url.username||url.password||url.search||url.hash)throw Error('staging fence required');
+ if((!local&&!stage&&!cutover&&!gated)||url.username||url.password||url.search||url.hash)throw Error('staging fence required');
  if(Object.hasOwn(c,'remoteTimeoutMs')&&(!stage||!integer(c.remoteTimeoutMs)||c.remoteTimeoutMs<15000||c.remoteTimeoutMs>90000))throw Error('invalid staging remote timeout');
  const dir=fs.realpathSync(c.directory),ds=fs.statSync(dir);
  if(dir!==c.directory||!path.basename(dir).startsWith('whiteboard-unified-')||!ds.isDirectory()||ds.uid!==process.getuid()||(ds.mode&0o077)!==0)throw Error('private unified directory required');
  if(cutover&&(path.dirname(dir)!==fs.realpathSync(os.tmpdir())||!path.basename(dir).startsWith('whiteboard-unified-cutover-rehearsal-')||cutoverDirectoryDigest(c.generation,c.cutoverProof.expectedOwner,dir)!==c.cutoverProof.writerDirectoryDigest))throw Error('private cutover rehearsal directory required');
+ if(path.basename(dir).startsWith('whiteboard-unified-witness-')&&!gated)throw Error('witnessed fixture cannot use ordinary stage');
+ if(gated&&projectionMode(c)!==path.basename(dir).startsWith('whiteboard-unified-witness-projection-'))throw Error('witness projection directory mismatch');
+ if(gated&&(path.dirname(dir)!==fs.realpathSync(os.tmpdir())||!path.basename(dir).startsWith('whiteboard-unified-witness-')||cutoverDirectoryDigest(c.generation,wi.owner,dir)!==wi.writerDirectoryDigest))throw Error('private witnessed fixture directory required');
  if(c.bootstrap!==undefined&&(!model.initialize(c.bootstrap).ok||c.bootstrap.generation!==c.generation))throw Error('invalid bootstrap snapshot');
  return c;
 }
@@ -83,13 +97,13 @@ function ownerFor(c,initialize){
  if(!fs.existsSync(file)){
   if(!initialize)throw Error('durable writer owner missing');
   const fd=fs.openSync(file,'wx',0o600);
-  try{fs.writeFileSync(fd,JSON.stringify({generation:c.generation,owner:c.cutoverProof?.expectedOwner??randomUUID()}));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+  try{fs.writeFileSync(fd,JSON.stringify({generation:c.generation,owner:c.cutoverProof?.expectedOwner??c.witnessIdentity?.owner??randomUUID()}));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
   const dirFd=fs.openSync(c.directory,'r');try{fs.fsyncSync(dirFd);}finally{fs.closeSync(dirFd);}
  }
  const stat=fs.lstatSync(file);
  if(!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077)!==0||stat.size>1024)throw Error('invalid writer owner file');
  const value=JSON.parse(fs.readFileSync(file,'utf8'));
- if(!exact(value,['generation','owner'])||value.generation!==c.generation||c.cutoverProof&&value.owner!==c.cutoverProof.expectedOwner||typeof value.owner!=='string'||!(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value.owner)))throw Error('invalid writer owner');
+ if(!exact(value,['generation','owner'])||value.generation!==c.generation||c.cutoverProof&&value.owner!==c.cutoverProof.expectedOwner||c.witnessIdentity&&value.owner!==c.witnessIdentity.owner||typeof value.owner!=='string'||!(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value.owner)))throw Error('invalid writer owner');
  return value.owner;
 }
 function verifyRemote(c,r,owner,releasing=false){
@@ -102,8 +116,17 @@ async function start(c,initialize,release){
  if(initialize&&(exists||!c.bootstrap))throw Error('explicit initial snapshot required, existing manifest cannot be initialized');
  if(!exists&&!initialize)throw Error('manifest missing; explicit initialization required');
  const bootstrapPlan=initialize?planBootstrap({snapshot:c.bootstrap,model,generation:c.generation,key:c.key}):null;
- const rehearsal=c.mode==='synthetic-cutover-rehearsal';
- const proof=c.cutoverProof;
+ const rehearsal=c.mode==='synthetic-cutover-rehearsal',witnessed=witnessedMode(c);
+ if(witnessed&&release)throw Error('synthetic witnessed release disabled');
+ if(witnessed&&initialize&&bootstrapPlan.envelope.digest!==c.witnessGenesis)throw Error('witnessed genesis mismatch');
+ const proof=c.cutoverProof,projectionWitnessed=projectionMode(c),projectionClient=projectionWitnessed?createWitnessClient(c.witness):null;
+ if(projectionWitnessed){
+  // Read-only capability before creating a local owner or touching a remote
+  // claim. Never probe an ordinary stage by attempting a write.
+  const probe=await gas('journal_projection_probe',{owner:c.witnessIdentity.owner});
+  if(!exact(probe,['ok','mode','generation','owner','genesisDigest'])||probe.mode!==remoteMode(c)||
+     probe.generation!==c.generation||probe.owner!==c.witnessIdentity.owner||probe.genesisDigest!==c.witnessGenesis)throw Error('projection witness endpoint mismatch');
+ }
  // Explicit rehearsal only. The management side must already have claimed
  // the exact owner. No identity creation/claim or local disk mutation occurs
  // before the independently pinned proof and phase are checked.
@@ -118,6 +141,13 @@ async function start(c,initialize,release){
  // restart must prove the SAME claim still exists; never silently reacquire
  // missing ownership or replace a different directory's owner.
  if(initialize){
+  if(projectionWitnessed){
+   // The dedicated GAS gate refuses all reads before exact owner binding.
+   // Prove independent genesis before installing that synthetic claim.
+   await projectionClient('checkpoint-read',{...c.witnessIdentity,checkpoint:{seq:0,digest:c.witnessGenesis}});
+   const claimed=await gas('journal_claim',{owner});
+   if(claimed.claimedOwner!==owner||claimed.generation!==c.generation)throw Error('owner claim unconfirmed');
+  }
   try{
    const pre=await gas('journal_read',{owner});
    const bootstrap=model.initialize(c.bootstrap);
@@ -127,7 +157,7 @@ async function start(c,initialize,release){
   }catch(e){
    if(!(e instanceof RemoteError)||e.reason!=='journal not initialized')throw e;
   }
-  if(!rehearsal){
+  if(!rehearsal&&!projectionWitnessed){
    const claimed=await gas('journal_claim',{owner});
    if(claimed.claimedOwner!==owner||claimed.generation!==c.generation)throw Error('owner claim unconfirmed');
   }
@@ -151,7 +181,9 @@ async function start(c,initialize,release){
  const tagged=event=>strictTransport?{...event,generation:c.generation}:event;
  let blocked=remote.blocked?'pending conflict':null,recovering=remote.pending.length>0,syncing=false,closed=false;
  let displayCursor=Date.now(),display=null,historyChanged=null;
- const writer=openStageWriter({directory:c.directory,model,initial,anchor,expectedGenesisDigest:proof?.genesisDigest,notify:result=>broadcastCommit(result)});
+ const writer=witnessed?await openWitnessedWriter({mode:'synthetic-commit-witness',directory:c.directory,model,initial,genesis:c.witnessGenesis,identity:c.witnessIdentity,witness:c.witness,remoteAnchor:anchor,notify:(result,s)=>broadcastCommit(result,s)}):
+  openStageWriter({directory:c.directory,model,initial,anchor,expectedGenesisDigest:proof?.genesisDigest,notify:result=>broadcastCommit(result)});
+ if(witnessed&&!writer.status().ok){writer.close();throw Error('witnessed startup reconciliation required');}
  if(writer.status().ackedSeq>anchor.seq){writer.close();throw Error('remote rollback behind durable acknowledgement');}
  if(rehearsal){
   try{
@@ -176,55 +208,72 @@ async function start(c,initialize,release){
   return;
  }
  function state(){return writer.status();}
+ function unavailable(){return witnessed&&!state().ok;}
+ function closeSubscribers(){for(const client of clients)client.end();clients.clear();}
  const metadata=r=>({id:r.id,contentId:r.contentId,version:r.version,order:r.order,rev:String(r.order),inserted:r.inserted});
  const entry=r=>({...metadata(r),board:r.board});
  const pendingCount=()=>state().pending;
- function snapshot(){
-  const s=state(),head=s.head,records=head.state.records,latest=records.at(-1);
+ function snapshot(s=state()){
+  const head=s.head,records=head.state.records,latest=records.at(-1);
   return {ok:true,unified:true,generation:c.generation,seq:head.state.seq,digest:head.digest,latestId:latestId(head),
    rev:String(head.state.seq+1),id:latest?.id??null,contentId:latest?.contentId??null,board:latest?.board??null,serverTime:Date.now(),
    pendingCount:s.pending,blocked:blocked??(recovering?'pending recovery':null),displayCursor,historyCursor:head.state.seq};
  }
  function send(event){const msg='data: '+JSON.stringify(event)+'\n\n';for(const client of clients){try{client.write(msg);}catch{}}}
- function broadcastCommit(result){
+ function broadcastCommit(result,verifiedState){
   const s=result.envelope.state,id=result.receipt.id,record=s.records.find(r=>r.id===id);
   historyChanged=tagged({action:'history_updated',id,cursor:s.seq,...(record?{entry:entry(record),pending:true}:{error:'not found'})});
-  send({...snapshot(),action:'journal_committed',receipt:result.receipt,historyChanged});
+  send({...snapshot(verifiedState),action:'journal_committed',receipt:result.receipt,historyChanged});
   send(historyChanged);
  }
  function lockReason(){return blocked??(recovering?'pending recovery':state().stopped?'writer stopped':null);}
  async function project(row){
   try{
-   const response=await gas('journal_project',{owner,op:row.op,receipt:row.receipt,digest:row.digest});
+   const params={owner,op:row.op,receipt:row.receipt,digest:row.digest};
+   if(projectionWitnessed){
+    const challenge=await gas('journal_projection_challenge',params);
+    const previous={seq:row.op.expectedSeq,digest:row.op.expectedDigest},checkpoint={seq:row.receipt.seq,digest:row.digest};
+    const sameCheckpoint=(a,b)=>exact(a,['seq','digest'])&&a.seq===b.seq&&a.digest===b.digest;
+    if(!exact(challenge,['ok','nonce','issuedAt','previous','checkpoint','opId'])||!idOK(challenge.nonce)||!integer(challenge.issuedAt)||
+       !sameCheckpoint(challenge.previous,previous)||!sameCheckpoint(challenge.checkpoint,checkpoint)||challenge.opId!==row.op.opId)throw Error('projection challenge mismatch');
+    const signed=await projectionClient('projection',{...c.witnessIdentity,previous,checkpoint,opId:row.op.opId},{nonce:challenge.nonce,issuedAt:challenge.issuedAt});
+    params.attestation=signed.attestation;
+   }
+   const response=await gas('journal_project',params);
    return {generation:response.generation,receipt:response.receipt,digest:response.digest};
   }catch(e){
-   if(e instanceof RemoteError&&!['busy','journal commit unconfirmed','journal unavailable'].includes(e.reason))blocked=e.reason;
+   if(e instanceof RemoteError&&!['busy','journal commit unconfirmed','journal unavailable','projection challenge unconfirmed','projection challenge unavailable','projection challenge consume unconfirmed'].includes(e.reason))blocked=e.reason;
    throw e;
   }
  }
  async function synchronize(){
   if(closed||syncing||blocked||state().stopped)return;
+  if(unavailable()){
+   const checked=await writer.reconcile();
+   if(checked.ok)closeSubscribers();
+   if(unavailable())return;
+  }
   syncing=true;
   try{
    // A local accepted operation is always delivered before speculative GAS
    // fallback work. Never rewrite the original receipt/digest to match a
    // later projection. Ambiguous responses leave the exact journal queued.
    while(!closed){
-    while(state().pending){
+    while(!unavailable()&&state().pending){
      const result=await writer.flushOne(project);
      if(!result.ok)return;
     }
     let r;
     try{r=await readRemote();}
     catch(e){if(e instanceof RemoteError&&e.reason!=='busy')blocked=e.reason;return;}
-    if(closed)return;
+    if(closed||unavailable())return;
     if(state().pending)continue; // a new local commit raced this read
     if(r.confirmed.digest!==state().head.digest||r.confirmed.state.seq!==state().head.state.seq){blocked='projection mismatch';return;}
     if(r.blocked){blocked='pending conflict';return;}
     if(!r.pending.length){recovering=false;return;}
     recovering=true;
-    const op=r.pending[0],result=writer.apply(op);
-    if(!result.ok){blocked='pending conflict';return;}
+    const op=r.pending[0],result=witnessed?await writer.apply(op):writer.apply(op);
+    if(!result.ok){if(unavailable()){closeSubscribers();return;}blocked='pending conflict';return;}
     if(result.duplicate){
      const row=writer.committed(op.opId);
      if(!row){blocked='pending conflict';return;}
@@ -270,15 +319,15 @@ async function start(c,initialize,release){
   }
  }
  const actions={journal_apply:null,publish_view:'publish',write_view:'publish',insert_history:'insert',history_update:'edit',delete_history:'delete'};
- function write(body){
+ async function write(body){
   if(!Object.hasOwn(actions,body.action))return [409,fail('canonical operation required')];
   if(!body.op||!body.op.type||actions[body.action]&&actions[body.action]!==body.op.type)return [409,fail('canonical operation required')];
   const reason=lockReason();
   // Exact already-committed retries stay readable even while recovery is
   // blocked, but never create a new operation while ownership is uncertain.
   if(reason&&!writer.committed(body.op.opId))return [409,fail(reason)];
-  const result=writer.apply(body.op);
-  if(!result.ok)return [409,result];
+  const result=witnessed?await writer.apply(body.op):writer.apply(body.op);
+  if(!result.ok){if(unavailable()){closeSubscribers();return [503,fail('witness boundary unavailable')];}return [409,result];}
   const s=state(),row=writer.committed(body.op.opId);
   void synchronize();
   return [200,{ok:true,duplicate:result.duplicate,generation:c.generation,receipt:result.receipt,committedDigest:row.digest,seq:s.head.state.seq,digest:s.head.digest,latestId:s.latestId,rev:String(s.head.state.seq+1),pending:row.receipt.seq>s.ackedSeq}];
@@ -294,6 +343,7 @@ async function start(c,initialize,release){
   if(req.method==='GET'){
    if(url.searchParams.get('t')!==c.viewToken)return json(404,fail('not found'));
    if(strictTransport&&url.searchParams.get('g')!==c.generation)return json(409,fail('generation mismatch'));
+   if(unavailable())return json(503,fail('witness boundary unavailable'));
    if(url.pathname.endsWith('/events')){
     res.writeHead(200,{'Content-Type':'text/event-stream','Connection':'keep-alive','X-Accel-Buffering':'no'});
     res.write('data: '+JSON.stringify(snapshot())+'\n\n');clients.add(res);req.on('close',()=>clients.delete(res));return;
@@ -303,16 +353,17 @@ async function start(c,initialize,release){
   if(req.method!=='POST')return json(404,fail('not found'));
   let raw='',tooLarge=false;
   req.on('data',chunk=>{if(tooLarge)return;raw+=chunk;if(raw.length>220000){tooLarge=true;raw='';}});
-  req.on('end',()=>{
+  req.on('end',async()=>{
    if(tooLarge)return json(413,fail('invalid request'));
    try{
     const body=JSON.parse(raw);
     if(!body||body.token!==c.viewToken)return json(403,fail('forbidden'));
-    if(body.action==='transport_mode'){const response=transportMode('unified',c.transportScope,c.generation);return json(response.ok?200:409,response);}
+    if(body.action==='transport_mode'){const response=transportMode(unavailable()?'frozen':'unified',c.transportScope,unavailable()?null:c.generation);return json(response.ok?200:409,response);}
     if(strictTransport&&body.generation!==c.generation)return json(409,fail('generation mismatch'));
+    if(unavailable())return json(503,fail('witness boundary unavailable'));
     const result=read(body);
     if(result!==undefined)return json(200,result);
-    const [status,value]=write(body);return json(status,value);
+    const [status,value]=await write(body);return json(status,value);
    }catch{return json(400,fail('invalid request'));}
   });
  });
@@ -320,7 +371,7 @@ async function start(c,initialize,release){
   if(closed)return;
   closed=true;clearInterval(timer);clearInterval(ping);
   for(const client of clients)client.end();clients.clear();
-  server.close();writer.close();
+  server.close();if(witnessed){try{writer.close();}catch{process.exitCode=1;}return;}writer.close();
  }
  try{
   // Block normal writes from the first request if boot observed fallback

@@ -7,7 +7,9 @@ import vm from 'node:vm';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {createHash} from 'node:crypto';
+import {createHash,generateKeyPairSync,sign} from 'node:crypto';
+import {witnessKeyId} from '../prototype/whiteboard/production-witness.mjs';
+import {cutoverDirectoryDigest} from '../prototype/whiteboard/cutover-rehearsal-admission.mjs';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
@@ -109,15 +111,15 @@ async function mockGas(){
  };
 }
 
-async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={},sharedGas}={}){
- const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'whiteboard-unified-'));
+async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={},sharedGas,directoryPrefix='whiteboard-unified-',configFactory}={}){
+ const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),directoryPrefix));
  const gas=sharedGas??await mockGas();if(primed)gas.state.confirmed=structuredClone(genesis);Object.assign(gas.state,remotePatch);
  const configPath=path.join(directory,'config.json'),listenPort=await freePort();
  let proc=null,logs='';
  const url='http://127.0.0.1:'+listenPort;
- const body={mode:'synthetic-local',generation,key,viewToken,endpoint:gas.url,directory,listenPort,bootstrap:snapshot,...configPatch};
+ const body={mode:'synthetic-local',generation,key,viewToken,endpoint:gas.url,directory,listenPort,bootstrap:snapshot,...configPatch,...configFactory?.(directory)};
  const http=(payload)=>localFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(r=>r.json());
- const api=(action,extra={})=>http({action,token:viewToken,...extra});
+ const api=(action,extra={})=>http({action,token:viewToken,...(body.mode==='synthetic-witnessed'?{generation}:{}),...extra});
  function launch({bootstrap=true,initialize=bootstrap,release=false}={}){
   const config={...body};if(!bootstrap)delete config.bootstrap;
   fs.writeFileSync(configPath,JSON.stringify(config),{mode:0o600});
@@ -469,4 +471,74 @@ test('opt-in transport capability requires exact generation for RPC/SSE and tags
  const selected=await f.http({action:'journal_read_view',token:viewToken,generation,displayAfter:ack.cursor-1});assert.equal(selected.display.id,id(1));assert.equal(selected.display.generation,generation);
  const fresh=await f.http({action:'journal_read_view',token:viewToken,generation});assert.equal(fresh.latestId,id(2));assert.equal(Object.hasOwn(fresh,'display'),false);
  assert.equal((await f.http({action:'history_get',token:viewToken,generation,id:id(1)})).generation,generation);
+});
+test('actual witnessed daemon holds HTTP/read/SSE/GAS until independent CAS, recovers exact lost ACK',async t=>{
+ const kp=generateKeyPairSync('rsa',{modulusLength:2048}),jwk=kp.publicKey.export({format:'jwk'}),kid=witnessKeyId(jwk),token='synthetic-daemon-witness-token-0123456789',owner=opId(88),scope=id(90);
+ let high={seq:0,digest:genesis.digest},accepted=null,hold=true,release=null,entered=false,loseAfter=false,offline=false,expectedIdentity;
+ const acceptedOps=[],eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ const signer=createServer(async(req,res)=>{
+  let raw='';for await(const chunk of req)raw+=chunk;
+  const {action,nonce,issuedAt,...expected}=JSON.parse(raw);
+  const reject=()=>res.writeHead(409).end('{}');
+  if(offline||req.headers.authorization!=='Bearer '+token||!expectedIdentity||!Object.keys(expectedIdentity).every(k=>expected[k]===expectedIdentity[k]))return reject();
+  let purpose;
+  if(action==='attest_checkpoint'){
+   purpose='checkpoint-read';if(!eq(expected.checkpoint,high))return reject();
+  }else if(action==='attest_commit'){
+   purpose='commit';
+   if(!eq(expected.checkpoint,high)){
+    if(!eq(expected.previous,high)||expected.checkpoint.seq!==high.seq+1)return reject();
+    accepted=structuredClone(expected);high=structuredClone(expected.checkpoint);acceptedOps.push(expected.opId);
+   }else if(!eq(accepted,expected))return reject();
+   if(hold){entered=true;await new Promise(r=>release=r);}
+   if(loseAfter){loseAfter=false;offline=true;return res.destroy();}
+  }else return reject();
+  const b64=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
+  const message=b64({alg:'RS256',typ:'whiteboard-witness+jws',kid})+'.'+b64({version:1,purpose,audience:'whiteboard-production',nonce,iat:issuedAt,exp:issuedAt+30000,...expected});
+  const attestation=message+'.'+sign('sha256',Buffer.from(message),kp.privateKey).toString('base64url');
+  res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({ok:true,attestation}));
+ });
+ const witnessPort=await listen(signer);t.after(async()=>{release?.();signer.closeAllConnections();await new Promise(r=>signer.close(r));});
+ const f=await fixture(t,{directoryPrefix:'whiteboard-unified-witness-',envPatch:{WHITEBOARD_UNIFIED_WITNESS_TEST:'1'},configFactory:directory=>({mode:'synthetic-witnessed',transportScope:scope,witnessGenesis:genesis.digest,witnessIdentity:(expectedIdentity={scope,generation,owner,hostDigest:id(91),writerDirectoryDigest:cutoverDirectoryDigest(generation,owner,directory),proofDigest:id(92)}),witness:{mode:'synthetic-witness',endpoint:'http://127.0.0.1:'+witnessPort,jwk,keyId:kid,clientToken:token}})});
+ f.launch();await f.ready();const events=await sse(f,t,generation);
+ await eventually(()=>events.events.length===1,'initial SSE');
+ const p=publish(genesis,1,'witnessed'),e=result(model.apply(genesis,p));
+ let returned=false;const request=f.api('journal_apply',{op:p}).then(r=>{returned=true;return r;});
+ await eventually(()=>entered,'held independent signature');assert.equal(f.readDisk().head.digest,e.digest);assert.equal(returned,false);
+ assert.equal(f.gas.state.projects.length,0);assert.equal(events.events.length,1);
+ assert.equal((await f.api('read_view')).ok,false);assert.equal((await f.api('history_get',{id:p.id})).ok,false);
+ assert.equal((await f.api('transport_mode')).mode,'frozen');
+ assert.equal((await localFetch(f.url+'/?t='+viewToken+'&g='+generation)).status,503);
+ assert.equal((await localFetch(f.url+'/events?t='+viewToken+'&g='+generation)).status,503);
+ hold=false;release();assert.equal((await request).ok,true);
+ await eventually(()=>events.events.some(x=>x.value?.action==='journal_committed'),'witnessed SSE');
+ await eventually(()=>f.gas.state.confirmed.digest===e.digest,'GAS projection after witness');
+ await eventually(async()=> (await f.api('read_view')).ok,'ready after projection');
+ assert.equal((await f.api('read_view')).digest,e.digest);
+ loseAfter=true;const p2=publish(e,2,'lost ACK'),e2=result(model.apply(e,p2));
+ const rejected=await f.api('journal_apply',{op:p2});assert.equal(rejected.ok,false);
+ assert.equal(f.readDisk().head.digest,e2.digest);assert.equal(f.gas.state.confirmed.digest,e.digest);
+ assert.equal((await f.api('read_view')).ok,false);
+ assert.equal(events.events.filter(x=>x.value?.action==='journal_committed').length,1);
+ await f.stop();offline=false;f.launch({bootstrap:false});await f.ready();
+ await eventually(()=>f.gas.state.confirmed.digest===e2.digest,'recovered exact projection');
+ await eventually(async()=> (await f.api('read_view')).ok,'ready after recovery');
+ assert.deepEqual(acceptedOps,[p.opId,p2.opId]);assert.equal((await f.api('journal_apply',{op:p2})).duplicate,true);
+ assert.equal((await f.api('read_view')).digest,e2.digest);
+ // A speculative GAS fallback cannot become confirmed or visible without
+ // the same witness facade. The timer eventually recovers it.
+ const p3=publish(e2,3,'fallback'),e3=result(model.apply(e2,p3));hold=true;entered=false;
+ f.gas.state.pending.push(p3);
+ await eventually(()=>entered,'held fallback witness',8500);
+ assert.equal(f.gas.state.confirmed.digest,e2.digest);assert.equal(f.readDisk().head.digest,e3.digest);
+ assert.equal((await f.api('read_view')).ok,false);
+ hold=false;release();
+ await eventually(()=>f.gas.state.confirmed.digest===e3.digest,'fallback projection after witness');
+ assert.deepEqual(acceptedOps,[p.opId,p2.opId,p3.opId]);
+});
+test('ordinary staging mode cannot enter a witnessed fixture directory',async t=>{
+ const f=await fixture(t,{directoryPrefix:'whiteboard-unified-witness-'});
+ const proc=f.launch();await once(proc,'exit');assert.notEqual(proc.exitCode,0);
+ assert.match(f.logs(),/whiteboard unified staging startup refused/);
+ assert.equal(f.gas.state.requests.length,0);
 });

@@ -58,7 +58,7 @@ function readProgress(r,plan,generation){
 // previously accepted prefix chunk by exact duplicate replay. A seal response
 // alone never permits local startup: caller also independently journal_reads.
 export async function importBootstrap({plan,owner,generation,gas,remoteMode='staging-isolated'}){
- if(!['staging-isolated','staging-cutover-rehearsal'].includes(remoteMode)||!ownerOK(owner)||plan.envelope.state.generation!==generation)throw Error('invalid bootstrap authority');
+ if(!['staging-isolated','staging-cutover-rehearsal','staging-synthetic-witnessed'].includes(remoteMode)||!ownerOK(owner)||plan.envelope.state.generation!==generation)throw Error('invalid bootstrap authority');
  if(plan.mode==='direct'){await gas('journal_init',{snapshot:plan.snapshot,owner});return;}
  if(plan.mode!=='chunked')throw Error('invalid bootstrap transport');
  const common={owner,expectedDigest:plan.envelope.digest};

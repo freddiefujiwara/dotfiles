@@ -135,5 +135,7 @@ function openDurableWriter({directory,model,initial,anchor,expectedGenesisDigest
  // The durable receipt and original operation digest enable an exact replay
  // even after later operations have advanced the projection. No mutable alias.
  function committed(opId){const row=data.journal.find(r=>r.op.opId===opId);return row?clone(row):null;}
- return {apply,flushOne,status,close,committed};
+ // Internal recovery access; never expose directly via a public transport.
+ function rowAt(seq){return integer(seq)&&seq>0&&seq<=data.journal.length?clone(data.journal[seq-1]):null;}
+ return {apply,flushOne,status,close,committed,rowAt};
 }
