@@ -148,10 +148,10 @@ async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={}
  t.after(async()=>{await stop();if(!sharedGas)await gas.close();fs.rmSync(directory,{recursive:true,force:true});});
  return f;
 }
-async function sse(f,t){
+async function sse(f,t,gen){
  const abort=new AbortController();
  t.after(()=>abort.abort());
- const response=await localFetch(f.url+'/events?t='+viewToken,{signal:abort.signal});
+ const response=await localFetch(f.url+'/events?t='+viewToken+(gen?'&g='+gen:''),{signal:abort.signal});
  assert.equal(response.status,200);
  const reader=response.body.getReader(),decoder=new TextDecoder(),events=[];
  let buffer='';
@@ -450,4 +450,23 @@ test('isolated stage remote timeout is explicitly bounded; default and one safe 
   assert.equal(post.options.redirect,'manual');assert.equal(get.options.redirect,'error');
   assert.equal(typeof post.options.body,'string');assert.equal(get.options.body,undefined);
  }
+});
+
+test('opt-in transport capability requires exact generation for RPC/SSE and tags shared display acknowledgement',async t=>{
+ const scope='c'.repeat(64),f=await fixture(t,{configPatch:{transportScope:scope}});f.launch();await eventually(async()=>{try{return (await f.http({action:'transport_mode',token:viewToken})).ok;}catch{return false;}},'capability ready');
+ assert.deepEqual(await f.http({action:'transport_mode',token:viewToken}),{ok:true,mode:'unified',generation,scope});
+ checkError(await f.http({action:'transport_mode',token:'wrong'}),'forbidden');
+ checkError(await f.http({action:'journal_read_view',token:viewToken}),'generation mismatch');
+ checkError(await f.http({action:'journal_read_view',token:viewToken,generation:'b'.repeat(64)}),'generation mismatch');
+ assert.equal((await localFetch(f.url+'/events?t='+viewToken)).status,409);
+ const stream=await sse(f,t,generation);
+ const applyOp=async op=>f.http({action:'journal_apply',token:viewToken,generation,op});
+ const first=await applyOp(publish(genesis,1,'first'));assert.equal(first.ok,true);
+ const one=model.apply(genesis,publish(genesis,1,'first')).envelope;
+ const second=await applyOp(publish(one,2,'second'));assert.equal(second.ok,true);
+ const ack=await f.http({action:'show_history',token:viewToken,generation,id:id(1)});assert.equal(ack.ok,true);assert.equal(ack.generation,generation);
+ await eventually(()=>stream.events.some(e=>e.value?.action==='show_history'&&e.value.generation===generation),'tagged display event');
+ const selected=await f.http({action:'journal_read_view',token:viewToken,generation,displayAfter:ack.cursor-1});assert.equal(selected.display.id,id(1));assert.equal(selected.display.generation,generation);
+ const fresh=await f.http({action:'journal_read_view',token:viewToken,generation});assert.equal(fresh.latestId,id(2));assert.equal(Object.hasOwn(fresh,'display'),false);
+ assert.equal((await f.http({action:'history_get',token:viewToken,generation,id:id(1)})).generation,generation);
 });

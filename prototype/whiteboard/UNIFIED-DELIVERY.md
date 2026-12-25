@@ -358,3 +358,130 @@ durable high-water witness must also prevent rollback of locally accepted
 but not-yet-projected operations across filesystem/machine restoration;
 matching a GAS genesis checkpoint is not that guarantee. No production
 activation or new authority generation is permitted by rehearsal.
+
+## Production safety preparation: transport capability, legacy freeze, witness
+
+This change does **not** enable production unified authority. The default
+legacy service continues to serve and write as before when no freeze is
+present. Existing isolated-stage configurations remain compatible. There is
+no automatic data migration, endpoint switch, remote key lookup, new
+production listener or deployment.
+
+### Authenticated discovery
+
+The shared viewer authorization currently identifies a board viewer role,
+not an individual Google account. An operator must separately provision one
+opaque 64-hex scope for that role, with the same value in the old distributor
+environment `WHITEBOARD_TRANSPORT_SCOPE`, isolated/unified config
+`transportScope` and GAS property `TRANSPORT_SCOPE`. It is not a credential
+or a hash of a refreshable token; it remains stable through credential
+rotation. A different role/board requires a distinct scope. Old drafts with
+an unknown scope, a different scope or a different generation cannot be
+automatically replayed under a new authority. Per-person identity would
+require a separate trusted credential contract, not a client-provided ID.
+
+An authenticated viewer POST `{action:"transport_mode",token:<existing view token>}`
+returns exactly `{ok:true,mode:"legacy"|"frozen"|"unified",generation,scope}`;
+generation is null for legacy/frozen and the verified 64-hex generation for
+unified. A missing/invalid scope is explicitly refused. Unauthorized callers
+cannot discover scope/mode; this route never posts, edits, selects a figure,
+acknowledges a pending write or attempts a fallback. Unknown action, timeout,
+invalid response or different scope/generation is not legacy permission.
+Prepare both distribution and GAS capabilities before activating a dependent
+frontend. If the old and new authorities disagree, the frontend must hold
+writes, not choose the more permissive answer.
+
+When the already isolated unified daemon has explicit `transportScope`,
+all other POSTs require the exact `generation` alongside the viewer token,
+and GET/SSE requires `g=<generation>` alongside the existing `t`. Shared
+selection acknowledgements/events and history invalidations carry the
+generation; the initial read with no display cursor still selects the
+latest ordered tail, not a prior ephemeral shared selection. A separate
+individual-URL view remains local. The old staging wire without scope is
+unchanged. A real production-unified transport is not made reachable by
+this capability or by supplying a scope.
+
+### Legacy write fence
+
+The legacy server observes an operator-provisioned marker
+`~/.local/share/whiteboard/legacy-write-fence` or the explicit
+`WHITEBOARD_LEGACY_WRITE_FROZEN` environment setting (any presence, even an
+invalid/empty value, means freeze). The daemon does not create, remove or
+interpret marker content. Once the process observes the marker or a
+non-ENOENT error reading its metadata, it latches frozen until exit.
+Frozen mode still permits authorized reads, but rejects all old publish,
+edit, delete, insert, restore/admission and display mutations, including
+an asynchronous edit that has reached its archive read but not yet entered
+the local queue. The central old GAS mutation path refuses new calls while
+frozen; a durable queued edit is retained, not discarded as an auth
+rejection. The old queue starts only once the old fixed loopback port is
+successfully owned, so a losing startup cannot project queued writes
+before finding that port occupied.
+
+This local guard is **not** evidence that an actual old process has stopped
+or that all old access paths have been closed. A previously issued GAS
+request may still be in flight; the real operator must close ingress,
+drain and verify all old operations and queues, fence all GAS deployments
+under their write lock, install the persistent local marker, stop old
+writers, verify exact state, and retain that marker. Never infer that an
+unknown remote queue, tombstone set or offline device draft is empty.
+Do not remove the marker or re-enable a previous legacy writer after new
+authority acceptance. A filesystem rollback or manually removed marker
+cannot substitute for independent external ownership/stop evidence.
+
+### Independent signed witness contract (verification only)
+
+`production-witness.mjs` implements actual RSA-SHA256 signature validation
+and a bounded challenge HTTP client. It is not wired to production daemon
+startup or to user-facing writes. The external witness must be independently
+operated, authenticate the writer (a separate private client authorization),
+verify actual exclusive ownership/legacy stop/complete data evidence, and
+keep its own durable high-water checkpoint. Trust material (RSA public JWK
+and its fingerprint, endpoint and dedicated client authority) is provisioned
+out of band by an authorized operator; never adopt a key or endpoint from
+the witness's response or from a browser. This code does not deploy or
+prove the external witness's independent infrastructure.
+
+The compact RS256 JWS has exact header
+`{alg:"RS256",typ:"whiteboard-witness+jws",kid}`; kid is hex SHA-256 of
+UTF-8 JSON serialization of `{e,kty:"RSA",n}`. JWK is public RSA only,
+canonical base64url modulus/exponent, e=AQAB, 2048–4096 bits. The verifier
+checks signature, canonical base64url and compact JSON, exact fields, the
+independently pinned key, a fresh one-use 64-hex challenge nonce, epoch-ms
+iat/exp of at most 60 seconds, exact local expected scope/generation/owner,
+host/directory/proof digests, canonical history genesis and checkpoint.
+A cutover-admission assertion additionally requires all nine signed
+exclusive ownership, independently witnessed high-water, legacy stop/fence
+and complete-data flags true, five unsettled queue counts exactly zero,
+the exact legacy capture digest/revision base, and fenced or active phase.
+A caller cannot make its own booleans into an authorization.
+
+The external request carries the nonce, challenge issue time,
+purpose/expected identity and checkpoint, not the completion booleans.
+The future HTTPS witness client refuses obvious loopback hostnames; the
+operator still verifies its physical independence separately. The client accepts the exact already authenticated GAS-issued challenge for
+a subsequent one-use GAS admission; or generates a cryptographically random
+nonce for its own independent observation. It requires the exact successful
+signed response, refuses redirect, bounds response length and times out;
+an ambiguous response is not success. A separate future `attest_commit`
+assertion binds the same identity, exact previous and next monotonic
+checkpoints plus immutable opId. Its witness must persist a compare-and-
+swap high-water before signing and support exact replay after a lost reply,
+never sign a caller's checkpoint without checking its own durable state.
+
+The real production writer cannot be enabled until every accepted local
+commit has an independently verified witness acknowledgement before HTTP
+acceptance, SSE, read visibility or any other claim of commitment. If a
+witness acknowledgement is ambiguous, preserve the exact operation and
+stop new writes until reconciled. Existing isolated stage intentionally
+retains its asynchronous behavior. The current code verifies the contract
+and a synthetic independent CAS only; it does not alter the actual writer's
+notification/read/receipt boundary or supply a real witness. Even a valid
+signed attestation returns `activationAllowed:false`. GAS's corresponding
+one-use authenticated admission also remains frozen.
+
+The paired synthetic cross-CIT exercises the exact reviewed GAS source in
+a VM, its genuine signed challenge and one-use consumption, a real local
+RSA signing witness, the actual distribution daemon's authenticated
+generation-bound discovery, and old mutation refusal. It never accesses
+or activates any real production system.

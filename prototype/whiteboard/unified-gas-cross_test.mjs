@@ -7,11 +7,12 @@ import vm from 'node:vm';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {createHash,randomUUID} from 'node:crypto';
+import {createHash,randomUUID,generateKeyPairSync,sign} from 'node:crypto';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {createJournalModel,latestId} from './unified-journal.mjs';
 import {cutoverDirectoryDigest} from './cutover-rehearsal-admission.mjs';
+import {createWitnessClient,witnessKeyId} from './production-witness.mjs';
 
 const source=fs.readFileSync(new URL('../../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
 const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
@@ -39,14 +40,14 @@ async function eventually(fn,description='condition',ms=7000){
 async function listen(s){s.listen(0,'127.0.0.1');await once(s,'listening');return s.address().port;}
 async function freePort(){const s=createServer();const port=await listen(s);await new Promise(r=>s.close(r));return port;}
 
-const token=viewToken,stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP',cutoverState='UNIFIED_CUTOVER_STATE',cutoverProof='UNIFIED_CUTOVER_PROOF';
+const token=viewToken,stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP',cutoverState='UNIFIED_CUTOVER_STATE',cutoverProof='UNIFIED_CUTOVER_PROOF',productionChallenge='UNIFIED_PRODUCTION_CHALLENGE';
 const ownerId='00000000-0000-4000-8000-000000000001';
 const hash=b=>createHash('sha256').update(JSON.stringify(b)).digest('hex');
 // Local manual cross-CIT: execute only the reviewed GAS adapter sources
 // from a caller-specified checkout, with synthetic services and loopback HTTP.
 const gasDirectory=process.env.WHITEBOARD_GAS_ADAPTER_CHECKOUT;
 assert.ok(gasDirectory,'WHITEBOARD_GAS_ADAPTER_CHECKOUT is required');
-const expectedSources={'Code.js':'30865812f51209567e2398e58799b166b58875dc8ff9ab39c4e5b7af20ff816b','UnifiedJournal.js':'4b24d476fc6e3492fc79e4d2bb7c41f2a2c83b60d54cf3a4fdf738f5a75aedb1','UnifiedAdapter.js':'fb84844e41b4d68dbff5df73729c191663c80f3ab963251896ace05b1086d027'};
+const expectedSources={'Code.js':'0090213a023a99e8051d4cd1c1b0c448ae50ba2040d57ec8ebf7cc75a85cffc0','UnifiedJournal.js':'4b24d476fc6e3492fc79e4d2bb7c41f2a2c83b60d54cf3a4fdf738f5a75aedb1','UnifiedAdapter.js':'5eb4d1764a1b84f1993b16bb0ca1e5b4a8ff535cec06878c3b486b05e7fc44b4','JwtLibrary.js':'80ec32b73496d51270251f8d108d970b985200747d77a055218b76a19f75d71b'};
 const sources=Object.entries(expectedSources).map(([name,digest])=>{
  const bytes=fs.readFileSync(path.join(gasDirectory,name));
  assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,'unexpected GAS source; refuse to execute');
@@ -58,7 +59,7 @@ function gasFixture(options={}){
   UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
  const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
  const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
- const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState,productionChallenge].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
  const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
   assert.match(name,/^unified-(?:journal|bootstrap-(?:index|chunk))-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
   if(fault.create)throw Error('quota');
@@ -74,7 +75,7 @@ function gasFixture(options={}){
  let held=false;
  const context=vm.createContext({ContentService:{MimeType:{JSON:'json'},createTextOutput:s=>({setMimeType:()=>JSON.parse(s)})},PropertiesService:{getScriptProperties:()=>props},
   ScriptApp:{getScriptId:()=>fault.project??stage},DriveApp:{Access:{PRIVATE:'PRIVATE'},getFolderById:id=>{calls.folderReads++;assert.equal(id,folderId);return folder;},getFileById:id=>files.get(id)},
-  Utilities:{getUuid:randomUUID,DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},
+  Utilities:{getUuid:randomUUID,base64DecodeWebSafe:s=>[...Buffer.from(s,'base64url')].map(x=>x>127?x-256:x),base64EncodeWebSafe:bytes=>Buffer.from(bytes.map(x=>x&255)).toString('base64url'),DigestAlgorithm:{SHA_256:'sha'},Charset:{UTF_8:'UTF-8'},computeDigest:(_,s)=>[...createHash('sha256').update(s).digest()].map(x=>x>127?x-256:x)},
   LockService:{getScriptLock:()=>{let own=false;return {tryLock:()=>{fault.beforeLock?.();if(fault.busy||held)return false;held=own=true;return true;},hasLock:()=>own,releaseLock:()=>{assert.equal(own,true);held=own=false;calls.released++;}};}}});
  for(const s of sources)new vm.Script(s.source,{filename:process.cwd()+'/'+s.name}).runInContext(context);
  const normalize=b=>JSON.parse(JSON.stringify(context.validate_(b))),model=createJournalModel(normalize);
@@ -323,4 +324,41 @@ test('actual GAS/daemon cutover rehearsal: explicit fenced preparation cannot se
  assert.equal(g.values.board_chunk_0,JSON.stringify(oldBoard));assert.equal(g.values.whiteboard_history_index,undefined);
  assert.ok(f.gas.state.requests.filter(r=>r.action==='journal_bootstrap_chunk').length>0);
  assert.ok(!f.gas.state.requests.some(r=>['write_view','history_put','fallback_ack','journal_claim'].includes(r.action)));
+});
+
+test('actual GAS-issued one-use nonce and independent RSA witness round trip remains frozen, with matching authenticated transport scope',async t=>{
+ const scope=id(4000),owner=ownerId,productionKey='synthetic-production-admission-only'.repeat(2),clientToken='synthetic-independent-witness'.repeat(2);
+ const pair=generateKeyPairSync('rsa',{modulusLength:2048}),pub=pair.publicKey.export({format:'jwk'}),jwk={e:pub.e,kty:'RSA',n:pub.n},kid=witnessKeyId(jwk);
+ const expected={scope,generation,owner,hostDigest:id(21),writerDirectoryDigest:id(22),proofDigest:id(23),legacyCaptureDigest:id(24),genesisDigest:genesis.digest,legacyRevisionBase:1000,phase:'fenced',checkpoint:{seq:0,digest:genesis.digest}};
+ const g=gasFixture({values:{TRANSPORT_SCOPE:scope,UNIFIED_JOURNAL_ENV:'production',UNIFIED_PRODUCTION_GATE:'true',UNIFIED_PRODUCTION_SCRIPT_ID:stage,UNIFIED_PRODUCTION_KEY:productionKey,UNIFIED_PRODUCTION_EXPECTED:JSON.stringify(expected),UNIFIED_PRODUCTION_WITNESS_JWK:JSON.stringify(jwk)}});
+ const auth={key:productionKey,owner},reply=g.post('journal_production_challenge',{},auth);assert.equal(reply.ok,true);assert.equal(reply.activationAllowed,false);assert.equal(reply.generation,generation);assert.equal(reply.owner,owner);
+ const challenge={nonce:reply.nonce,issuedAt:reply.issuedAt};
+ const witness=createServer(async(req,res)=>{
+  assert.equal(req.headers.authorization,'Bearer '+clientToken);let raw='';for await(const b of req)raw+=b;const body=JSON.parse(raw);
+  assert.equal(body.action,'attest_cutover');assert.equal(body.nonce,challenge.nonce);assert.equal(body.issuedAt,challenge.issuedAt);
+  assert.equal(body.hostDigest,expected.hostDigest);assert.deepEqual(body.checkpoint,expected.checkpoint);
+  assert.equal(Object.hasOwn(body,'legacyWriterStopped'),false);
+  const payload={version:1,purpose:'cutover-admission',audience:'whiteboard-production',nonce:challenge.nonce,iat:Date.now(),exp:Date.now()+30000,...expected,
+   ...Object.fromEntries(['legacyIngressClosed','legacyWriterStopped','mutationFenceInstalled','oldDeploymentsFenced','completeTombstones','completeQueues','completeDeviceDrafts','exclusiveOwner','independentHighWater'].map(k=>[k,true])),
+   queues:{inFlight:0,legacyOutbox:0,gasPending:0,deviceDrafts:0,unifiedPending:0}};
+  const b64=x=>Buffer.from(JSON.stringify(x)).toString('base64url'),message=b64({alg:'RS256',typ:'whiteboard-witness+jws',kid})+'.'+b64(payload);
+  const attestation=message+'.'+sign('sha256',Buffer.from(message),pair.privateKey).toString('base64url');
+  res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({ok:true,attestation}));
+ });
+ const port=await listen(witness);t.after(()=>{witness.closeAllConnections();return new Promise(r=>witness.close(r));});
+ const transport=createWitnessClient({endpoint:'http://127.0.0.1:'+port,jwk,keyId:kid,clientToken,mode:'synthetic-witness'});
+ const signed=await transport('cutover-admission',expected,challenge);assert.equal(signed.verified,true);assert.equal(signed.activationAllowed,false);
+ const admitted=g.post('journal_production_admission',{attestation:signed.attestation},auth);
+ assert.deepEqual(admitted,{ok:true,verified:true,mode:'frozen',activationAllowed:false,generation,owner,checkpoint:expected.checkpoint});
+ assert.equal(g.post('journal_production_admission',{attestation:signed.attestation},auth).error,'production challenge unavailable');
+ assert.equal(g.values[pointer],undefined);assert.equal(g.values[claimKey],undefined);
+ assert.deepEqual(g.post('transport_mode',{}, {token}),{ok:true,mode:'frozen',generation:null,scope});
+ assert.equal(g.post('transport_mode',{}, {token:'wrong'}).ok,false);assert.equal(g.post('write_view',{board:normalize(board('blocked'))},{token}).ok,false);
+ assert.equal(g.post('journal_init',{snapshot},auth).ok,false);
+ const f=await fixture(t,{configPatch:{transportScope:scope}});f.gas.gas.values.TRANSPORT_SCOPE=scope;
+ f.launch();await eventually(async()=>{try{return (await f.api('transport_mode')).ok;}catch{return false;}},'unified transport capability');
+ const expectedMode={ok:true,mode:'unified',generation,scope};
+ assert.deepEqual(await f.api('transport_mode'),expectedMode);assert.deepEqual(f.gas.gas.post('transport_mode',{}, {token}),expectedMode);
+ assert.equal((await f.api('journal_read_view')).error,'generation mismatch');
+ assert.equal((await f.api('journal_read_view',{generation})).generation,generation);
 });

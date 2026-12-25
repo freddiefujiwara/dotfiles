@@ -6,11 +6,14 @@ import path from 'node:path';
 import os from 'node:os';
 import {createHash} from 'node:crypto';
 import {createHistoryQueue} from './whiteboard-history-queue.mjs';
+import {transportMode,createLegacyWriteFence} from './whiteboard-transport-contract.mjs';
 
 const PORT = 8911;
 const DIR = path.join(os.homedir(), '.local/share/whiteboard');
 const BOARD_FILE = path.join(DIR, 'board.json');
 const POST_META = path.join(DIR, 'post-meta.json');
+const legacyFrozen=createLegacyWriteFence({configured:process.env.WHITEBOARD_LEGACY_WRITE_FROZEN,marker:path.join(DIR,'legacy-write-fence'),lstat:fs.lstatSync});
+const transportScope=process.env.WHITEBOARD_TRANSPORT_SCOPE;
 const KEY_FILE = path.join(os.homedir(), '.config/whiteboard/write-key');
 const VIEW_FILE = path.join(os.homedir(), '.config/whiteboard/view-token');
 // Trusted history deployment configuration only;
@@ -83,6 +86,7 @@ let deletingHistory=false,restoringHistory=false,historyEditsInFlight=0;
 const validHistoryId=id=>typeof id==='string'&&/^[a-f0-9]{64}$/.test(id);
 
 function saveCurrent(next,postId=null,submittedAt=Date.now()){
+  if(legacyFrozen())throw Error('legacy writer fenced');
   const nextRev=String(Math.max(Date.now(),Number(rev)+1));
   const meta={postId,submittedAt,rev:nextRev,hash:hash(next)};
   fs.writeFileSync(BOARD_FILE+'.tmp',JSON.stringify(next));
@@ -95,6 +99,9 @@ function saveCurrent(next,postId=null,submittedAt=Date.now()){
 }
 
 async function gasRequest(action,params={}){
+  // Central backstop for in-flight requests and the durable edit queue.
+  // Throw (retryable), never return forbidden and discard an accepted job.
+  if(!['history_list','history_get','history_restore_info'].includes(action)&&legacyFrozen())throw Error('legacy writer fenced');
   const resp=await fetch(HISTORY_ENDPOINT,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},
     body:JSON.stringify({action,token:viewToken,...params}),signal:AbortSignal.timeout(['history_update','history_restore_live'].includes(action)?15000:6000)});
   if(!resp.ok)throw Error('history unavailable');
@@ -156,7 +163,7 @@ async function prepareHistoryEdit(body,json){
  if(!validHistoryId(body.id)||body.expectedContentId!==body.id)
   return json(400,{ok:false,error:'invalid history update'});
  const {id}=body,original=board,originalRev=rev;
- const currentError=()=>board!==original||rev!==originalRev?'current board changed':deletingHistory||restoringHistory?'busy':null;
+ const currentError=()=>legacyFrozen()?'legacy writer fenced':board!==original||rev!==originalRev?'current board changed':deletingHistory||restoringHistory?'busy':null;
  if(!original||hash(original)!==id)return json(200,{ok:false,error:'current board changed'});
  if(deletingHistory||restoringHistory)return json(200,{ok:false,error:'busy'});
  try{
@@ -250,12 +257,12 @@ async function updateHistory(body,json){
   }
   if(restoringHistory)return json(409,{ok:false,error:'history restoration in progress'});
   if(deletingHistory)return json(409,{ok:false,error:'history deletion in progress'});
+  if(legacyFrozen())return json(409,{ok:false,error:'legacy writer fenced'});
   const result=queue.accept(entry,body.expectedContentId,next);
   editCache.delete(body.id);
   return json(200,result);
  }catch{return json(502,{ok:false,error:'history update unconfirmed'});}
 }
-queue.kick();
 async function deleteHistory(body,json){
   if(body.key!==key&&body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
   if(!validHistoryId(body.id))return json(400,{ok:false,error:'invalid history id'});
@@ -269,6 +276,7 @@ async function deleteHistory(body,json){
     if(!board)return json(409,{ok:false,error:'current board unavailable'});
     const liveId=hash(board);
     const list=await lookupHistory(id);
+    if(legacyFrozen())return json(409,{ok:false,error:'legacy writer fenced'});
     if(list.deletedIds.includes(id)&&id!==liveId){
       inserts=inserts.filter(x=>x.id!==id);
       return json(200,{ok:true,id,deleted:true,duplicate:true,replaced:false,rev});
@@ -337,6 +345,10 @@ const server = http.createServer((req, res) => {
     req.on('end', async () => {
       try {
         const body = JSON.parse(raw);
+        if(body.action==='transport_mode'){
+          if(body.token!==viewToken)return json(403,{ok:false,error:'forbidden'});
+          const response=transportMode(legacyFrozen()?'frozen':'legacy',transportScope);return json(response.ok?200:409,response);
+        }
         if (body.action === 'read_view') {
           if (typeof body.token !== 'string' || body.token !== viewToken) return json(403, {ok:false,error:'forbidden'});
           const pending=Number.isSafeInteger(body.insertAfter)?inserts.filter(x=>Number(x.rev)>body.insertAfter):[];
@@ -344,6 +356,12 @@ const server = http.createServer((req, res) => {
           return json(200, {ok:true,rev,board,serverTime:Date.now(),...(pending.length?{inserts:pending}:{}),...displayState(body.displayAfter),...historyState(body.historyAfter)});
         }
         if(['history_get','history_list'].includes(body.action))return await readHistory(body,json);
+        if(legacyFrozen()){
+          const viewerOnly=['history_prepare_edit','history_restore_info','history_restore_live','history_update','write_view','publish_view','prepare_history_delete'].includes(body.action);
+          const shared=['delete_history','insert_history','show_history'].includes(body.action);
+          const authorized=viewerOnly?body.token===viewToken:shared?body.key===key||body.token===viewToken:body.key===key;
+          return authorized?json(409,{ok:false,error:'legacy writer fenced'}):json(403,{ok:false,error:'forbidden'});
+        }
         if(body.action==='delete_history')return await deleteHistory(body,json);
         if(body.action==='history_prepare_edit')return await runHistoryEdit(prepareHistoryEdit,body,json);
         if(body.action==='history_restore_info')return await historyRestoreInfo(body,json);
@@ -409,5 +427,9 @@ const server = http.createServer((req, res) => {
   }
   json(404, { ok: false, error: 'not found' });
 });
-server.listen(PORT, '127.0.0.1', () => console.log(`whiteboard-server on 127.0.0.1:${PORT}`));
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`whiteboard-server on 127.0.0.1:${PORT}`);
+  // A losing process cannot start projecting an old queue before port ownership.
+  if(!legacyFrozen())queue.kick();
+});
 
