@@ -417,3 +417,34 @@ test('explicit release fails without exact settled head and succeeds only after 
  assert.equal(f.gas.state.requests.filter(r=>r.action==='journal_claim').length,1);
  assert.equal(f.readDisk().ackedSeq,2);
 });
+
+test('isolated stage remote timeout is explicitly bounded; default and one safe redirect deadline are preserved',async t=>{
+ const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'whiteboard-unified-'));
+ t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+ const configPath=path.join(directory,'config.json');
+ const source=fs.readFileSync(serverFile,'utf8'),begin=source.indexOf('const fail='),end=source.indexOf('function ownerFor');
+ assert.ok(begin>=0&&end>begin);
+ const signals=[],requests=[];
+ const fakeSignal={timeout:ms=>{const signal={ms};signals.push(signal);return signal;}};
+ const fakeFetch=async(url,options)=>{
+  requests.push({url,options});
+  if(requests.length%2===1)return {status:302,headers:{get:()=> 'https://script.googleusercontent.com/synthetic-result'}};
+  return {status:200,ok:true,json:async()=>({ok:true})};
+ };
+ const {loadConfig,createRemote}=vm.runInNewContext(source.slice(begin,end)+'\n({loadConfig,createRemote})',{fs,path,process:{getuid:()=>process.getuid(),env:{WHITEBOARD_UNIFIED_TEST:'1'}},URL,createJournalModel,AbortSignal:fakeSignal,fetch:fakeFetch});
+ const stage={mode:'staging-isolated',generation,key,viewToken,endpoint:'https://script.google.com/macros/s/synthetic-stage/exec',directory,listenPort:40001,bootstrap:snapshot};
+ const read=config=>{fs.writeFileSync(configPath,JSON.stringify(config),{mode:0o600});return loadConfig(configPath);};
+ for(const value of [14999,90001,15000.5,'90000',null,0])assert.throws(()=>read({...stage,remoteTimeoutMs:value}),/invalid staging remote timeout/);
+ const local={...stage,mode:'synthetic-local',endpoint:'http://127.0.0.1:40002'};
+ assert.throws(()=>read({...local,remoteTimeoutMs:90000}),/invalid staging remote timeout/);
+ assert.throws(()=>read({...stage,mode:'production',remoteTimeoutMs:90000}),/staging fence required/);
+ assert.equal(read(local).remoteTimeoutMs,undefined);
+ for(const [config,expected] of [[stage,15000],[{...stage,remoteTimeoutMs:15000},15000],[{...stage,remoteTimeoutMs:90000},90000]]){
+  const c=read(config);await createRemote(c)('journal_read');
+  const signal=signals.at(-1),[post,get]=requests.slice(-2);
+  assert.equal(signal.ms,expected);
+  assert.equal(post.options.signal,signal);assert.equal(get.options.signal,signal);
+  assert.equal(post.options.redirect,'manual');assert.equal(get.options.redirect,'error');
+  assert.equal(typeof post.options.body,'string');assert.equal(get.options.body,undefined);
+ }
+});

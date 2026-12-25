@@ -85,6 +85,10 @@ canonical operation rather than guess CAS state from a legacy request.
      deployment URL (`script.google.com/macros/s/.../exec`).
    - `directory`: absolute real path to the private data directory.
    - `listenPort`: private loopback port, 1024–65535.
+   - `remoteTimeoutMs`: optional isolated staging only, integer 15000–90000;
+     default 15000 unchanged. The same deadline covers the GAS POST and safe
+     ContentService redirect GET. Set explicitly for a slow stage network;
+     synthetic-local and all non-stage modes reject this override.
    - `bootstrap`: reviewed complete snapshot from step 3, only for explicit
      initial activation.
 
