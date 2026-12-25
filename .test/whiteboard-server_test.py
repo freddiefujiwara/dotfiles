@@ -51,6 +51,8 @@ def main():
     (cfg / "view-token").write_text(VIEW)
     # Isolated fake GAS archive: no real board, account, or network.
     archive, deleted, gas_calls = {}, set(), []
+    admission_calls = []
+    admission_lock = threading.Lock()
     flags = {"fail_delete": False, "bad_snapshot": False}
     entered, release = threading.Event(), threading.Event()
     def digest(scene):
@@ -79,6 +81,22 @@ def main():
             elif action=="history_put":
                 ident=remember(body["board"],body["rev"])
                 result={"ok":True,"retained":True,"entry":{"id":ident}}
+            elif action=="history_prepare_edit":
+                admission_calls.append(body)
+                ident=digest(body["board"])
+                assert ident==body["id"]==body["expectedContentId"]
+                if flags.get("pause_admission"):
+                    entered.set()
+                    assert release.wait(4)
+                with admission_lock:
+                    if flags.get("legacy_gas"): result={"ok":False,"error":"forbidden"}
+                    elif flags.get("disable_edit"): result={"ok":False,"error":"history update disabled"}
+                    elif ident in deleted: result={"ok":False,"error":"history deleted"}
+                    elif ident not in archive and len(archive)>=20: result={"ok":False,"error":"history capacity"}
+                    else:
+                        if ident not in archive: remember(body["board"],body["rev"])
+                        result={"ok":True,"retained":True,"entry":{k:v for k,v in archive[ident].items() if k!="board"}}
+                        if flags.get("bad_admission"): result["entry"]["id"]="f"*64
             elif action=="history_update":
                 current=archive.get(ident)
                 if flags.get("fail_update"): result={"ok":False,"error":"busy"}
@@ -342,6 +360,10 @@ def main():
         thread.start();assert entered.wait(2)
         assert post(future)==409
         assert delete(old_id)[0]==409
+        calls=len(gas_calls)
+        assert request({"action":"history_prepare_edit","token":VIEW,"id":new_id,
+                        "expectedContentId":new_id})[1]=={"ok":False,"error":"busy"}
+        assert len(gas_calls)==calls
         assert get_board()==newer  # read remains available
         release.set();thread.join(5)
         assert not thread.is_alive() and results[0][0]==200
@@ -381,6 +403,90 @@ def main():
         assert get_board()==edited and live_id in deleted
         assert archive[old_id]["id"]==old_id and archive[old_id]["board"]==edited
         assert archive[old_id]["contentId"]==edited_content and old_id not in deleted
+        # Directly editing a new live figure needs explicit, non-pruning
+        # admission. No browser-supplied figure/revision is trusted.
+        archive.clear();deleted.clear()
+        fresh={**legacy,"objects":[{**OBJ[0],"text":"unarchived live"}]}
+        amended={**legacy,"objects":[{**OBJ[0],"text":"edited admitted live"}]}
+        assert post(fresh)==200
+        live=read_view(VIEW)[1]
+        ident=digest(fresh)
+        prepare={"action":"history_prepare_edit","token":VIEW,"id":ident,"expectedContentId":ident}
+        assert request({"action":"history_get","token":VIEW,"id":ident,"edit":True})[1]=={"ok":False,"error":"not found"}
+        calls=len(gas_calls)
+        assert request({**prepare,"token":"wrong","key":KEY})[0]==403
+        assert request({**prepare,"token":KEY})[0]==403
+        assert request({**prepare,"expectedContentId":"bad"})[0]==400
+        assert request({**prepare,"id":"bad"})[0]==400
+        assert request({**prepare,"id":"f"*64,"expectedContentId":"f"*64})[1]["error"]=="current board changed"
+        assert len(gas_calls)==calls
+        for i in range(20):
+            remember({**legacy,"objects":[{**OBJ[0],"text":f"preserve {i}"}]},int(live["rev"])-i-1)
+        preserved=archive.copy()
+        assert request(prepare)[1]=={"ok":False,"error":"history capacity"}
+        assert archive==preserved
+        archive.pop(next(iter(archive)))
+        preserved=archive.copy()
+        deleted.add(ident)
+        assert request(prepare)[1]=={"ok":False,"error":"history deleted"}
+        deleted.remove(ident)
+        flags["disable_edit"]=True
+        assert request(prepare)[1]=={"ok":False,"error":"history update disabled"}
+        flags["disable_edit"]=False
+        flags["legacy_gas"]=True
+        assert request(prepare)[1]=={"ok":False,"error":"forbidden"}
+        flags["legacy_gas"]=False
+        assert archive==preserved
+        before=board_file.read_bytes(),board_file.stat().st_mtime_ns
+        with urllib.request.urlopen(url,timeout=2) as one, urllib.request.urlopen(url,timeout=2) as two:
+            assert sse_data(one)["rev"]==live["rev"]==sse_data(two)["rev"]
+            # Even if caller supplies bogus board/rev, only captured live data goes to GAS.
+            status,result=request({**prepare,"board":amended,"rev":"1"})
+            assert status==200 and result["editable"] and result["entry"]==archive[ident]
+            assert admission_calls[-1]["board"]==fresh and admission_calls[-1]["rev"]==live["rev"]
+            assert archive[ident]=={"id":ident,"board":fresh,"rev":live["rev"]}
+            assert len(archive)==20 and all(archive[k]==v for k,v in preserved.items())
+            assert request(prepare)[1]==result
+            flags["bad_admission"]=True
+            assert request(prepare)[0]==502
+            flags["bad_admission"]=False
+            flags["bad_snapshot"]=True
+            assert request(prepare)[0]==502
+            flags["bad_snapshot"]=False
+            flags["fail_update"]=True
+            edit_live={**prepare,"action":"history_update","board":amended}
+            status,result=request(edit_live)
+            assert status==200 and result["pending"] and result["entry"]["contentId"]==digest(amended)
+            event=sse_data(one)
+            assert event==sse_data(two) and event["entry"]["id"]==ident and event["entry"]["board"]==amended
+            assert archive[ident]["board"]==fresh
+            assert request(prepare)[1]["entry"]["board"]==amended  # repeat after concurrent edit
+            conflict={**edit_live,"board":{**legacy,"objects":[]}}
+            assert request(conflict)[1]["error"]=="history conflict"
+        flags["fail_update"]=False
+        for _ in range(50):
+            if archive[ident]["board"]==amended and not json.loads((board_file.parent/"history-outbox.json").read_text()):break
+            time.sleep(.1)
+        else:raise AssertionError("admitted history edit not saved")
+        assert request(prepare)[1]["entry"]["contentId"]==digest(amended)
+        assert read_view(VIEW)[1]["rev"]==live["rev"]
+        assert (board_file.read_bytes(),board_file.stat().st_mtime_ns)==before
+        assert len(archive)==20 and all(archive[k]==v for k,v in preserved.items())
+        # A new live post while admission is in flight is not replaced. The
+        # observed old baseline can be archived, but no stale edit is accepted.
+        archive.clear()
+        racing={**legacy,"objects":[{**OBJ[0],"text":"admission race original"}]}
+        assert post(racing)==200
+        racing_id=digest(racing)
+        flags["pause_admission"]=True
+        entered.clear();release.clear();results=[]
+        thread=threading.Thread(target=lambda:results.append(request({**prepare,"id":racing_id,"expectedContentId":racing_id})))
+        thread.start();assert entered.wait(2)
+        assert post(fresh)==200
+        release.set();thread.join(5);flags["pause_admission"]=False
+        assert not thread.is_alive() and results==[(200,{"ok":False,"error":"current board changed"})]
+        assert archive[racing_id]["board"]==racing and "contentId" not in archive[racing_id]
+        assert get_board()==fresh and set(archive)=={racing_id}
         print("whiteboard-server_test: ok")
     finally:
         proc.terminate()
