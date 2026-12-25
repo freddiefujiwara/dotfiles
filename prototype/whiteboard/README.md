@@ -1,4 +1,7 @@
-# Phase 3: isolated distributor writer prototype
+# Phase 3: isolated distributor writer reference
+
+The explicit isolated staging daemon now reuses the durable writer; see
+[UNIFIED-DELIVERY.md](UNIFIED-DELIVERY.md). The legacy service remains unchanged.
 
 Not a deployment, runtime entry point, or migration. The existing
 whiteboard server, config, keys, network endpoints and GAS are untouched.
@@ -80,8 +83,9 @@ certified. The model keeps full journal/receipts/tombstones; it must stop
 before filesystem quotas or snapshot-size constraints and needs a proved
 checkpoint/compaction design for scale.
 
-Production remains on legacy authority. Do not activate this prototype,
-point it at real storage, read production data, or send GAS/SSE requests.
+Production remains on legacy authority. The prototype entry still accepts only
+synthetic temporary storage. Use the separate staging daemon only under its
+explicit fenced activation contract; never point it at production storage.
 A later adapter must implement a server-only credential and owner-controlled
 exclusive authority fence, complete shadow snapshot capture, real
 staging commit and crash/replay tests, durable external high-water anchor and
