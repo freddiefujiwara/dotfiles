@@ -438,6 +438,9 @@ test('isolated stage remote timeout is explicitly bounded; default and one safe 
  const local={...stage,mode:'synthetic-local',endpoint:'http://127.0.0.1:40002'};
  assert.throws(()=>read({...local,remoteTimeoutMs:90000}),/invalid staging remote timeout/);
  assert.throws(()=>read({...stage,mode:'production',remoteTimeoutMs:90000}),/staging fence required/);
+ // Diagnostic or forged proof input must never open production mode.
+ assert.throws(()=>read({...stage,mode:'production',cutoverProof:{activationAllowed:true,syntheticProofConsistent:true}}),/invalid unified configuration/);
+ assert.equal(requests.length,0);
  assert.equal(read(local).remoteTimeoutMs,undefined);
  for(const [config,expected] of [[stage,15000],[{...stage,remoteTimeoutMs:15000},15000],[{...stage,remoteTimeoutMs:90000},90000]]){
   const c=read(config);await createRemote(c)('journal_read');
