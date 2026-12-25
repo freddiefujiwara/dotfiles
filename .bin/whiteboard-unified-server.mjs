@@ -7,6 +7,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
 import {openStageWriter} from '../prototype/whiteboard/durable-writer.mjs';
+import {planBootstrap,importBootstrap} from '../prototype/whiteboard/chunked-bootstrap.mjs';
 
 const fail=error=>({ok:false,error});
 const idOK=id=>typeof id==='string'&&/^[a-f0-9]{64}$/.test(id);
@@ -92,6 +93,7 @@ async function start(c,initialize,release){
  const gas=createRemote(c),file=path.join(c.directory,'manifest.json'),exists=fs.existsSync(file);
  if(initialize&&(exists||!c.bootstrap))throw Error('explicit initial snapshot required, existing manifest cannot be initialized');
  if(!exists&&!initialize)throw Error('manifest missing; explicit initialization required');
+ const bootstrapPlan=initialize?planBootstrap({snapshot:c.bootstrap,model,generation:c.generation,key:c.key}):null;
  const owner=ownerFor(c,initialize);
  // Only explicit initial activation can create an owner claim. A normal
  // restart must prove the SAME claim still exists; never silently reacquire
@@ -114,7 +116,7 @@ async function start(c,initialize,release){
  try{remote=await readRemote();}
  catch(e){
   if(!initialize||!(e instanceof RemoteError)||e.reason!=='journal not initialized')throw e;
-  await gas('journal_init',{snapshot:c.bootstrap,owner});
+  await importBootstrap({plan:bootstrapPlan,owner,generation:c.generation,gas});
   remote=await readRemote();
  }
  let initial;

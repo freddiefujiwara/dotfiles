@@ -38,14 +38,14 @@ async function eventually(fn,description='condition',ms=7000){
 async function listen(s){s.listen(0,'127.0.0.1');await once(s,'listening');return s.address().port;}
 async function freePort(){const s=createServer();const port=await listen(s);await new Promise(r=>s.close(r));return port;}
 
-const token=viewToken,stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM';
+const token=viewToken,stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP';
 const ownerId='00000000-0000-4000-8000-000000000001';
 const hash=b=>createHash('sha256').update(JSON.stringify(b)).digest('hex');
 // Local manual cross-CIT: execute only the reviewed GAS adapter sources
 // from a caller-specified checkout, with synthetic services and loopback HTTP.
 const gasDirectory=process.env.WHITEBOARD_GAS_ADAPTER_CHECKOUT;
 assert.ok(gasDirectory,'WHITEBOARD_GAS_ADAPTER_CHECKOUT is required');
-const expectedSources={'Code.js':'a56ecbf7b733ff65fe7875af9d5e4d2cfb01e662e345bd8c800a05f1c39b2bff','UnifiedJournal.js':'a48936751cea9a6e530cb9dff90fbae07ff7acdac08b4ffed5bb984ab4483404','UnifiedAdapter.js':'803ad398891879176f909c7b63c9a2814680053c72a221a6e3e72b3297ec762e'};
+const expectedSources={'Code.js':'401f4cd7d1e55a951c063af75c99635a2db4be4ee9852ad1b58c0cf76429ed6e','UnifiedJournal.js':'a48936751cea9a6e530cb9dff90fbae07ff7acdac08b4ffed5bb984ab4483404','UnifiedAdapter.js':'c3bf1c3b8914c2a59a269d215dc2f9c2dcd0353a406deb49af8991dbf349274a'};
 const sources=Object.entries(expectedSources).map(([name,digest])=>{
  const bytes=fs.readFileSync(path.join(gasDirectory,name));
  assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,'unexpected GAS source; refuse to execute');
@@ -57,9 +57,9 @@ function gasFixture(options={}){
   UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
  const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
  const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
- const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
  const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
-  assert.match(name,/^unified-journal-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
+  assert.match(name,/^unified-(?:journal|bootstrap-(?:index|chunk))-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
   if(fault.create)throw Error('quota');
   const fileId='f'+(++calls.allocated),file=resource({name,raw,getId:()=>fileId,getName:()=>file.name,getBlob:()=>({getDataAsString:()=>file.raw}),
    getParents:()=>{let used=false;return {hasNext:()=>!used,next:()=>{used=true;return {getId:()=>file.parent};}};},
@@ -89,7 +89,7 @@ function gasFixture(options={}){
  return {values,calls,files,fault,folder,context,model,post,init,claim,snapshot,publish,cmd,record,project,file};
 }
 async function mockGas(){
- const gas=gasFixture(),state={hold:false,loseResponse:false,loseReleaseResponse:false,waiters:[],requests:[]};
+ const gas=gasFixture(),state={hold:false,loseResponse:false,loseReleaseResponse:false,loseBootstrap:null,waiters:[],requests:[]};
  const remote=createServer(async(req,res)=>{
   let raw='';for await(const buf of req)raw+=buf;
   const body=JSON.parse(raw);state.requests.push(body);
@@ -97,6 +97,7 @@ async function mockGas(){
   const result=gas.context.doPost({postData:{contents:raw}});
   if(body.action==='journal_project'&&state.loseResponse){state.loseResponse=false;return res.destroy();}
   if(body.action==='journal_release'&&state.loseReleaseResponse){state.loseReleaseResponse=false;return res.destroy();}
+  if(body.action===state.loseBootstrap){state.loseBootstrap=null;return res.destroy();}
   if(!res.destroyed)res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(result));
  });
  const port=await listen(remote);
@@ -227,4 +228,40 @@ test('actual GAS doPost and real unified distribution HTTP: durable local commit
  const restart=f.launch({bootstrap:false}),[refused]=await once(restart,'exit');
  assert.notEqual(refused,0,f.logs());
  assert.equal(gas.post('journal_read',{owner:realOwner}).claimed,false);
+});
+
+test('actual GAS chunked bootstrap crosses a 564k snapshot and lost replies; exact same owner resumes before any local manifest',async t=>{
+ const records=Array.from({length:16},(_,i)=>{
+  const b=normalize({schema:1,demo:true,objects:[{id:'img',type:'image',x:0,y:0,w:100,h:20,text:'synthetic 🗺️ '+i,src:'data:image/png;base64,'+'A'.repeat(36000)}]});
+  return {id:id(i+1),contentId:hash(b),version:1,order:i+1,inserted:false,board:b};
+ });
+ const big={generation,records,tombstones:[{id:id(9999),kind:'legacy',marker:'synthetic-deleted'}],complete:true};
+ assert.ok(Buffer.byteLength(JSON.stringify(big))>564443);
+ const expected=model.initialize(big).envelope,f=await fixture(t,{configPatch:{bootstrap:big}}),gas=f.gas.gas;
+ const manifest=path.join(f.directory,'manifest.json'),ownerFile=path.join(f.directory,'owner.json');
+ let owner;
+ for(const stage of ['journal_bootstrap_begin','journal_bootstrap_chunk','journal_bootstrap_seal']){
+  f.gas.state.loseBootstrap=stage;
+  const p=f.launch(),[code]=await once(p,'exit');assert.notEqual(code,0,f.logs());
+  assert.equal(fs.existsSync(manifest),false);assert.equal(fs.existsSync(path.join(f.directory,'writer.lock')),false);
+  const currentOwner=JSON.parse(fs.readFileSync(ownerFile,'utf8')).owner;
+  if(owner)assert.equal(currentOwner,owner);else owner=currentOwner;
+  assert.equal(gas.post('journal_claim',{owner:ownerId}).error,'writer already claimed');
+  if(stage!=='journal_bootstrap_seal'){
+   assert.equal(gas.values[pointer],undefined);assert.equal(gas.post('journal_read',{owner}).error,'journal not initialized');
+   assert.equal(gas.post('journal_init',{snapshot,owner}).error,'bootstrap in progress');
+  }else assert.deepEqual(gas.post('journal_read',{owner}).confirmed,expected);
+  await assert.rejects(f.api('read_view')); // no serving until exact seal/readback
+ }
+ f.launch();await f.ready();assert.deepEqual(f.readDisk().head,expected);assert.equal(f.readDisk().ackedSeq,0);
+ assert.deepEqual(gas.post('journal_read',{owner}).confirmed,expected);
+ const listed=await f.api('history_list');assert.deepEqual(listed.orderedIds,records.map(r=>r.id));
+ assert.equal((await f.api('read_view')).latestId,records.at(-1).id);
+ const calls=f.gas.state.requests.filter(r=>r.action.startsWith('journal_bootstrap_'));
+ assert.ok(calls.every(r=>r.owner===owner&&r.generation===generation&&r.expectedDigest===expected.digest&&JSON.stringify(r).length<=220000));
+ const firstChunks=calls.filter(r=>r.action==='journal_bootstrap_chunk'&&r.index===0);assert.ok(firstChunks.length>=2);assert.deepEqual(firstChunks[0],firstChunks[1]);
+ assert.equal(f.gas.state.requests.filter(r=>r.action==='journal_init').length,0);
+ assert.equal(gas.values.whiteboard_history_index,undefined);assert.equal(gas.values.board_meta,undefined);assert.ok(gas.values[uploadKey]);
+ await f.stop();f.launch({bootstrap:false});await f.ready();assert.deepEqual(f.readDisk().head,expected);
+ assert.equal(JSON.parse(fs.readFileSync(ownerFile,'utf8')).owner,owner);
 });
