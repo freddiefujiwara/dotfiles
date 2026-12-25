@@ -235,3 +235,57 @@ Never convert this synthetic result into a production config or bypass the
 runtime stage fence; a future production-admission implementation needs
 its own test and review. This rehearsal does not alter the legacy service
 or the existing staging runtime.
+
+## Large isolated bootstrap transfer
+
+The explicit `--initialize` command now checks a complete validated
+bootstrap's prospective GAS manifest (8 MiB characters) and local checksum
+manifest (32 MiB UTF-8 bytes) **before** acquiring a remote owner claim.
+It uses the exact full serialized JSON request, including the private
+credential supplied by the existing config, to decide whether
+`journal_init` fits the 220,000-character GAS request ceiling. Small
+bootstraps retain that existing route. No credential is printed or written
+by the transfer planner.
+
+A larger bootstrap uses the coordinated isolated-stage adapter's
+`journal_bootstrap_begin` / `journal_bootstrap_chunk` /
+`journal_bootstrap_seal` operations. The complete canonical snapshot is
+serialized once and split into nonempty chunks of at most 60,000 UTF-16
+code units, without separating surrogate pairs. Each exact RPC body must
+fit the original request ceiling. The initial owner, generation, canonical
+genesis digest, total character count, chunk count and contiguous index are
+bound throughout. The destination records each chunk and index immutably,
+without creating a canonical manifest before seal. No legacy data is
+silently discarded to fit, and the new mode is not available for production.
+
+An ambiguous begin, chunk or seal response refuses startup. Re-run the
+same explicit `--initialize` command, with the same **unchanged** private
+snapshot/config/directory and durable owner; never reset the remote
+reservation, change owner, or substitute a smaller snapshot. The begin
+response returns a validated prefix count. The driver verifies every
+already accepted chunk through exact duplicate replay before sending the
+remainder, refusing inconsistent acknowledgement, generation, digest or
+byte count. Seal must return the exact verified genesis and owner, no
+pending operations or conflict, followed by the daemon's independent
+authenticated `journal_read` equality check. Only then can the local
+manifest be created and the HTTP listener open. A lost seal response can be
+resolved on restart by verifying that exact confirmed genesis. A normal
+restart without `--initialize` never starts or resumes a bootstrap.
+
+There is no automatic abort, cleanup, or secondary writer. Retain staging
+reservation files and immutable revisions; any different-snapshot recovery
+requires a separately authorized operator decision. Real large staging
+transfer latency and quota/retention still need explicitly authorized
+verification, separate from the synthetic tests.
+
+The paired cross-CIT pins the reviewed GAS code from the chunked-bootstrap
+adapter. It executes that source only in a synthetic VM with private
+in-memory Drive/Properties and loopback HTTP: a 16-record image-rich
+fixture larger than 564,443 bytes, lost responses at begin/chunk/seal,
+no local state or listener before exact remote seal, and same-owner restart.
+No real GAS data, credential, configuration or production mode is used.
+
+```sh
+node --test .test/whiteboard-chunked-bootstrap_test.mjs
+WHITEBOARD_GAS_ADAPTER_CHECKOUT=/path/to/whiteboard-gas node --test prototype/whiteboard/unified-gas-cross_test.mjs
+```
