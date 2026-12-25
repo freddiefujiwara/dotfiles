@@ -11,6 +11,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {createJournalModel,latestId} from './unified-journal.mjs';
+import {cutoverDirectoryDigest} from './cutover-rehearsal-admission.mjs';
 
 const source=fs.readFileSync(new URL('../../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
 const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
@@ -38,14 +39,14 @@ async function eventually(fn,description='condition',ms=7000){
 async function listen(s){s.listen(0,'127.0.0.1');await once(s,'listening');return s.address().port;}
 async function freePort(){const s=createServer();const port=await listen(s);await new Promise(r=>s.close(r));return port;}
 
-const token=viewToken,stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP';
+const token=viewToken,stage='synthetic-stage',folderId='synthetic-unified-folder',pointer='UNIFIED_JOURNAL_POINTER',claimKey='UNIFIED_JOURNAL_CLAIM',uploadKey='UNIFIED_JOURNAL_BOOTSTRAP',cutoverState='UNIFIED_CUTOVER_STATE',cutoverProof='UNIFIED_CUTOVER_PROOF';
 const ownerId='00000000-0000-4000-8000-000000000001';
 const hash=b=>createHash('sha256').update(JSON.stringify(b)).digest('hex');
 // Local manual cross-CIT: execute only the reviewed GAS adapter sources
 // from a caller-specified checkout, with synthetic services and loopback HTTP.
 const gasDirectory=process.env.WHITEBOARD_GAS_ADAPTER_CHECKOUT;
 assert.ok(gasDirectory,'WHITEBOARD_GAS_ADAPTER_CHECKOUT is required');
-const expectedSources={'Code.js':'401f4cd7d1e55a951c063af75c99635a2db4be4ee9852ad1b58c0cf76429ed6e','UnifiedJournal.js':'a48936751cea9a6e530cb9dff90fbae07ff7acdac08b4ffed5bb984ab4483404','UnifiedAdapter.js':'c3bf1c3b8914c2a59a269d215dc2f9c2dcd0353a406deb49af8991dbf349274a'};
+const expectedSources={'Code.js':'30865812f51209567e2398e58799b166b58875dc8ff9ab39c4e5b7af20ff816b','UnifiedJournal.js':'4b24d476fc6e3492fc79e4d2bb7c41f2a2c83b60d54cf3a4fdf738f5a75aedb1','UnifiedAdapter.js':'fb84844e41b4d68dbff5df73729c191663c80f3ab963251896ace05b1086d027'};
 const sources=Object.entries(expectedSources).map(([name,digest])=>{
  const bytes=fs.readFileSync(path.join(gasDirectory,name));
  assert.equal(createHash('sha256').update(bytes).digest('hex'),digest,'unexpected GAS source; refuse to execute');
@@ -57,7 +58,7 @@ function gasFixture(options={}){
   UNIFIED_JOURNAL_KEY:key,UNIFIED_JOURNAL_FOLDER_ID:folderId,...options.values};
  const calls={allocated:0,sets:0,claimSets:0,released:0,folderReads:0},files=new Map(),fault={...options.fault};
  const owner={getEmail:()=> 'owner@example.invalid'},resource=(extra={})=>({getOwner:()=>owner,getViewers:()=>[],getEditors:()=>[],getSharingAccess:()=> 'PRIVATE',isTrashed:()=>false,...extra});
- const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
+ const props={getProperty:k=>values[k],setProperty:(k,v)=>{assert.ok([pointer,claimKey,uploadKey,cutoverState].includes(k));const mode=k===pointer?fault.set:fault.claimSet;if(k===pointer)calls.sets++;else calls.claimSets++;if(mode==='before')throw Error('set failed');values[k]=v;if(mode==='after')throw Error('ambiguous');},setProperties:o=>Object.assign(values,o)};
  const folder=resource({getId:()=>folderId,createFile:(name,raw,mime)=>{
   assert.match(name,/^unified-(?:journal|bootstrap-(?:index|chunk))-[a-f0-9-]{36}\.json$/);assert.equal(mime,'application/json');
   if(fault.create)throw Error('quota');
@@ -106,8 +107,8 @@ async function mockGas(){
   async close(){this.release();remote.closeAllConnections();await new Promise(resolve=>remote.close(resolve));}
  };
 }
-async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={}}={}){
- const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'whiteboard-unified-'));
+async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={},directoryPrefix='whiteboard-unified-'}={}){
+ const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),directoryPrefix));
  const gas=await mockGas();if(primed)gas.state.confirmed=structuredClone(genesis);Object.assign(gas.state,remotePatch);
  const configPath=path.join(directory,'config.json'),listenPort=await freePort();
  let proc=null,logs='';
@@ -115,12 +116,12 @@ async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={}
  const body={mode:'synthetic-local',generation,key,viewToken,endpoint:gas.url,directory,listenPort,bootstrap:snapshot,...configPatch};
  const http=(payload)=>localFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(r=>r.json());
  const api=(action,extra={})=>http({action,token:viewToken,...extra});
- function launch({bootstrap=true,initialize=bootstrap,release=false}={}){
-  const config={...body};if(!bootstrap)delete config.bootstrap;
+ function launch({bootstrap=true,initialize=bootstrap,release=false,overrides={},extraEnv={}}={}){
+  const config={...body,...overrides};if(!bootstrap)delete config.bootstrap;
   fs.writeFileSync(configPath,JSON.stringify(config),{mode:0o600});
   logs='';
   proc=spawn(process.execPath,[serverFile,configPath,...(initialize?['--initialize']:release?['--release']:[])],{
-    env:{PATH:process.env.PATH,HOME:directory,WHITEBOARD_UNIFIED_TEST:'1',...envPatch},stdio:['ignore','pipe','pipe'],
+    env:{PATH:process.env.PATH,HOME:directory,WHITEBOARD_UNIFIED_TEST:'1',...envPatch,...extraEnv},stdio:['ignore','pipe','pipe'],
   });
   proc.stdout.on('data',b=>logs+=b);proc.stderr.on('data',b=>logs+=b);
   return proc;
@@ -139,7 +140,7 @@ async function fixture(t,{primed=false,configPatch={},envPatch={},remotePatch={}
   }
   proc=null;
  }
- const f={directory,gas,url,api,http,launch,ready,stop,
+ const f={directory,gas,url,api,http,launch,ready,stop,config:body,
   readDisk:()=>JSON.parse(fs.readFileSync(path.join(directory,'manifest.json'),'utf8')).data,
   logs:()=>logs};
  t.after(async()=>{await stop();await gas.close();fs.rmSync(directory,{recursive:true,force:true});});
@@ -264,4 +265,62 @@ test('actual GAS chunked bootstrap crosses a 564k snapshot and lost replies; exa
  assert.equal(gas.values.whiteboard_history_index,undefined);assert.equal(gas.values.board_meta,undefined);assert.ok(gas.values[uploadKey]);
  await f.stop();f.launch({bootstrap:false});await f.ready();assert.deepEqual(f.readDisk().head,expected);
  assert.equal(JSON.parse(fs.readFileSync(ownerFile,'utf8')).owner,owner);
+});
+
+test('actual GAS/daemon cutover rehearsal: explicit fenced preparation cannot serve; active preclaim and directory proof alone admit exact unified state',async t=>{
+ const f=await fixture(t,{directoryPrefix:'whiteboard-unified-cutover-rehearsal-',envPatch:{WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL:'1'}}),g=f.gas.gas;
+ const owner=ownerId,boardRows=Array.from({length:3},(_,i)=>{
+  const b=normalize({schema:1,demo:true,objects:[{id:'img',type:'image',x:0,y:0,w:100,h:20,text:'rehearsal '+i,src:'data:image/png;base64,'+'A'.repeat(80000)}]});
+  return {id:id(i+1),contentId:hash(b),version:1,order:100+i,inserted:false,board:b};
+ });
+ const boot={generation,records:boardRows,tombstones:[{id:id(999),kind:'legacy',marker:'synthetic tombstone'}],complete:true};
+ assert.ok(JSON.stringify(boot).length>220000);
+ const canonical=model.initialize(boot).envelope,legacyCaptureDigest=hash({synthetic:true}),capture={complete:true,legacyDigest:legacyCaptureDigest,canonicalDigest:canonical.digest};
+ const checkpoint={generation,owner,seq:0,digest:canonical.digest};
+ const p={generation,owner,legacyRevisionBase:1000,stableIdAware:true,writerDirectoryDigest:cutoverDirectoryDigest(generation,owner,f.directory),captures:[capture,structuredClone(capture)],externalCheckpoint:checkpoint,distributorCheckpoint:structuredClone(checkpoint),queues:{inFlight:0,legacyOutbox:0,gasPending:0,deviceDrafts:0,unifiedPending:0},
+  ...Object.fromEntries(['privateStorage','separateStorage','separateKey','legacyIngressClosed','legacyWriterStopped','mutationFenceInstalled','oldDeploymentsFenced','completeTombstones','completeQueues','completeDeviceDrafts'].map(k=>[k,true]))};
+ const privateProof={expectedOwner:owner,proofDigest:hash(p),legacyCaptureDigest,genesisDigest:canonical.digest,legacyRevisionBase:1000,writerDirectoryDigest:p.writerDirectoryDigest};
+ const oldBoard=normalize(board('old raw baseline must not reappear'));
+ g.values.board_meta=JSON.stringify({rev:'999',chunks:1});g.values.board_chunk_0=JSON.stringify(oldBoard);
+ g.values.UNIFIED_CUTOVER_REHEARSAL='true';g.values[cutoverProof]=JSON.stringify(p);
+ Object.assign(f.config,{mode:'synthetic-cutover-rehearsal',cutoverProof:privateProof,bootstrap:boot});
+ const manifest=path.join(f.directory,'manifest.json'),ownerFile=path.join(f.directory,'owner.json');
+ const read=()=>g.post('journal_cutover_read',{owner});
+ const transition=(expectedPhase,targetPhase)=>g.post('journal_cutover_transition',{owner,expectedPhase,targetPhase,expectedProofDigest:privateProof.proofDigest});
+ const noListener=async()=>assert.rejects(f.api('read_view'));
+ const failStart=async options=>{const proc=f.launch(options),[code]=await once(proc,'exit');assert.notEqual(code,0,f.logs());await noListener();};
+ assert.equal(g.claim(owner).ok,true);assert.equal(read().phase,'legacy');
+ await failStart();assert.equal(fs.existsSync(ownerFile),false);
+ assert.equal(transition('legacy','prepared').phase,'prepared');await failStart();assert.equal(fs.existsSync(manifest),false);
+ assert.equal(transition('prepared','fenced').phase,'fenced');await failStart({extraEnv:{WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL:'0'}});assert.equal(fs.existsSync(ownerFile),false);
+ const other=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'whiteboard-unified-cutover-rehearsal-'));
+ t.after(()=>fs.rmSync(other,{recursive:true,force:true}));
+ await failStart({overrides:{directory:other}});assert.equal(fs.existsSync(path.join(other,'owner.json')),false);
+ await failStart({overrides:{cutoverProof:{...privateProof,proofDigest:id(888)}}});assert.equal(fs.existsSync(ownerFile),false);
+ const prep=f.launch(),[prepared]=await once(prep,'exit');assert.equal(prepared,0,f.logs());assert.match(f.logs(),/listener disabled/);await noListener();
+ assert.equal(JSON.parse(fs.readFileSync(ownerFile,'utf8')).owner,owner);assert.deepEqual(f.readDisk().head,canonical);assert.deepEqual(g.post('journal_read',{owner}).confirmed,canonical);
+ assert.equal(g.post('journal_read',{owner}).mode,'staging-cutover-rehearsal');assert.equal(g.post('read_view',{}, {token}).board.objects[0].text,oldBoard.objects[0].text);
+ assert.equal(g.post('journal_pending_accept',{op:publish(canonical,7,'blocked'),expectedRevision:0},{token}).error,'cutover not active');
+ await failStart({bootstrap:false}); // proof fenced, no listener
+ const savedProof=f.config.cutoverProof;delete f.config.cutoverProof;f.config.mode='synthetic-local';
+ await failStart({bootstrap:false}); // same owner/manifest, old protocol still refuses
+ f.config.mode='synthetic-cutover-rehearsal';f.config.cutoverProof=savedProof;
+ assert.equal(transition('fenced','active').phase,'active');
+ f.launch({bootstrap:false});await f.ready();assert.equal((await f.api('read_view')).latestId,boardRows.at(-1).id);
+ const competing=spawn(process.execPath,[serverFile,path.join(f.directory,'config.json')],{env:{PATH:process.env.PATH,HOME:f.directory,WHITEBOARD_UNIFIED_TEST:'1',WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL:'1'},stdio:'ignore'});const [competingCode]=await once(competing,'exit');assert.notEqual(competingCode,0);assert.equal((await f.api('read_view')).latestId,boardRows.at(-1).id);
+ assert.equal(g.post('read_view',{}, {token}).id,boardRows.at(-1).id);
+ const op=publish(canonical,7,'new unified only'),next=await apply(f,canonical,op);
+ await eventually(()=>f.readDisk().ackedSeq===1,'rehearsal actual project');
+ assert.deepEqual(g.post('journal_read',{owner}).confirmed,next);
+ assert.equal(g.post('read_view',{}, {token}).board.objects[0].text,'new unified only');
+ assert.equal(g.post('history_list',{}, {token}).entries[0].id,id(7));
+ assert.equal(g.post('fallback_get',{}, {token}).pending,null);
+ assert.equal(g.post('write_view',{board:oldBoard},{token}).error,'legacy writer fenced');
+ assert.equal(transition('active','legacy').error,'invalid cutover transition');
+ await f.stop();f.launch({bootstrap:false});await f.ready();assert.deepEqual(f.readDisk().head,next);
+ await f.stop();const original=g.values[cutoverProof];g.values[cutoverProof]=JSON.stringify({...p,completeTombstones:false});
+ assert.equal(g.post('read_view',{}, {token}).ok,false);await failStart({bootstrap:false});g.values[cutoverProof]=original;
+ assert.equal(g.values.board_chunk_0,JSON.stringify(oldBoard));assert.equal(g.values.whiteboard_history_index,undefined);
+ assert.ok(f.gas.state.requests.filter(r=>r.action==='journal_bootstrap_chunk').length>0);
+ assert.ok(!f.gas.state.requests.some(r=>['write_view','history_put','fallback_ack','journal_claim'].includes(r.action)));
 });

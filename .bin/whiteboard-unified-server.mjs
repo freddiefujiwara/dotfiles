@@ -4,10 +4,12 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
 import {openStageWriter} from '../prototype/whiteboard/durable-writer.mjs';
 import {planBootstrap,importBootstrap} from '../prototype/whiteboard/chunked-bootstrap.mjs';
+import {validCutoverProofConfig,verifyCutoverRehearsal,cutoverDirectoryDigest} from '../prototype/whiteboard/cutover-rehearsal-admission.mjs';
 
 const fail=error=>({ok:false,error});
 const idOK=id=>typeof id==='string'&&/^[a-f0-9]{64}$/.test(id);
@@ -34,21 +36,26 @@ function normalize(s) {
   }) };
 }
 const model=createJournalModel(normalize);
+const remoteMode=c=>c.mode==='synthetic-cutover-rehearsal'?'staging-cutover-rehearsal':'staging-isolated';
 const required=['mode','generation','key','viewToken','endpoint','directory','listenPort'];
 function loadConfig(file){
  const real=fs.realpathSync(file),stat=fs.statSync(real);
  if(real!==path.resolve(file)||!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077)!==0)throw Error('private configuration file required');
  const c=JSON.parse(fs.readFileSync(real,'utf8'));
- if(!exact(c,[...required,...['bootstrap','remoteTimeoutMs'].filter(k=>Object.hasOwn(c,k))])||
+ const rehearsal=c.mode==='synthetic-cutover-rehearsal';
+ if(!exact(c,[...required,...['bootstrap','remoteTimeoutMs'].filter(k=>Object.hasOwn(c,k)),...(rehearsal?['cutoverProof']:[])])||
     !idOK(c.generation)||!privateSecret(c.key)||!privateSecret(c.viewToken)||c.key===c.viewToken||
     !integer(c.listenPort)||c.listenPort>65535||typeof c.directory!=='string')throw Error('invalid unified configuration');
  const url=new URL(c.endpoint);
- const local=c.mode==='synthetic-local'&&process.env.WHITEBOARD_UNIFIED_TEST==='1'&&url.protocol==='http:'&&url.hostname==='127.0.0.1';
+ const loopback=process.env.WHITEBOARD_UNIFIED_TEST==='1'&&url.protocol==='http:'&&url.hostname==='127.0.0.1';
+ const local=c.mode==='synthetic-local'&&loopback;
+ const cutover=rehearsal&&loopback&&process.env.WHITEBOARD_UNIFIED_CUTOVER_REHEARSAL==='1'&&validCutoverProofConfig(c.cutoverProof);
  const stage=c.mode==='staging-isolated'&&url.protocol==='https:'&&url.hostname==='script.google.com'&&/^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url.pathname)&&c.listenPort>=1024;
- if((!local&&!stage)||url.username||url.password||url.search||url.hash)throw Error('staging fence required');
+ if((!local&&!stage&&!cutover)||url.username||url.password||url.search||url.hash)throw Error('staging fence required');
  if(Object.hasOwn(c,'remoteTimeoutMs')&&(!stage||!integer(c.remoteTimeoutMs)||c.remoteTimeoutMs<15000||c.remoteTimeoutMs>90000))throw Error('invalid staging remote timeout');
  const dir=fs.realpathSync(c.directory),ds=fs.statSync(dir);
  if(dir!==c.directory||!path.basename(dir).startsWith('whiteboard-unified-')||!ds.isDirectory()||ds.uid!==process.getuid()||(ds.mode&0o077)!==0)throw Error('private unified directory required');
+ if(cutover&&(path.dirname(dir)!==fs.realpathSync(os.tmpdir())||!path.basename(dir).startsWith('whiteboard-unified-cutover-rehearsal-')||cutoverDirectoryDigest(c.generation,c.cutoverProof.expectedOwner,dir)!==c.cutoverProof.writerDirectoryDigest))throw Error('private cutover rehearsal directory required');
  if(c.bootstrap!==undefined&&(!model.initialize(c.bootstrap).ok||c.bootstrap.generation!==c.generation))throw Error('invalid bootstrap snapshot');
  return c;
 }
@@ -75,17 +82,17 @@ function ownerFor(c,initialize){
  if(!fs.existsSync(file)){
   if(!initialize)throw Error('durable writer owner missing');
   const fd=fs.openSync(file,'wx',0o600);
-  try{fs.writeFileSync(fd,JSON.stringify({generation:c.generation,owner:randomUUID()}));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+  try{fs.writeFileSync(fd,JSON.stringify({generation:c.generation,owner:c.cutoverProof?.expectedOwner??randomUUID()}));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
   const dirFd=fs.openSync(c.directory,'r');try{fs.fsyncSync(dirFd);}finally{fs.closeSync(dirFd);}
  }
  const stat=fs.lstatSync(file);
  if(!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o077)!==0||stat.size>1024)throw Error('invalid writer owner file');
  const value=JSON.parse(fs.readFileSync(file,'utf8'));
- if(!exact(value,['generation','owner'])||value.generation!==c.generation||typeof value.owner!=='string'||!(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value.owner)))throw Error('invalid writer owner');
+ if(!exact(value,['generation','owner'])||value.generation!==c.generation||c.cutoverProof&&value.owner!==c.cutoverProof.expectedOwner||typeof value.owner!=='string'||!(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value.owner)))throw Error('invalid writer owner');
  return value.owner;
 }
 function verifyRemote(c,r,owner,releasing=false){
- if(r.generation!==c.generation||r.authority!=='distributor'||r.mode!=='staging-isolated'||!((r.claimed===true&&r.claimedOwner===owner)||(releasing&&r.claimed===false&&r.claimedOwner===null))||!integer(r.revision)||
+ if(r.generation!==c.generation||r.authority!=='distributor'||r.mode!==remoteMode(c)||!((r.claimed===true&&r.claimedOwner===owner)||(releasing&&r.claimed===false&&r.claimedOwner===null))||!integer(r.revision)||
     !model.verify(r.confirmed)||r.confirmed.state.generation!==c.generation||!Array.isArray(r.pending)||r.pendingCount!==r.pending.length||r.latestId!==latestId(r.confirmed))throw new RemoteError('generation mismatch');
  return r;
 }
@@ -94,6 +101,17 @@ async function start(c,initialize,release){
  if(initialize&&(exists||!c.bootstrap))throw Error('explicit initial snapshot required, existing manifest cannot be initialized');
  if(!exists&&!initialize)throw Error('manifest missing; explicit initialization required');
  const bootstrapPlan=initialize?planBootstrap({snapshot:c.bootstrap,model,generation:c.generation,key:c.key}):null;
+ const rehearsal=c.mode==='synthetic-cutover-rehearsal';
+ const proof=c.cutoverProof;
+ // Explicit rehearsal only. The management side must already have claimed
+ // the exact owner. No identity creation/claim or local disk mutation occurs
+ // before the independently pinned proof and phase are checked.
+ const gate=async phase=>verifyCutoverRehearsal({response:await gas('journal_cutover_read',{owner:proof.expectedOwner}),generation:c.generation,proof,phase});
+ if(rehearsal){
+  if(release)throw Error('cutover rehearsal release requires operator workflow');
+  await gate(initialize?'fenced':'active');
+  if(initialize&&(bootstrapPlan.envelope.digest!==proof.genesisDigest||bootstrapPlan.envelope.state.records.some(r=>r.order>proof.legacyRevisionBase)))throw Error('cutover rehearsal bootstrap mismatch');
+ }
  const owner=ownerFor(c,initialize);
  // Only explicit initial activation can create an owner claim. A normal
  // restart must prove the SAME claim still exists; never silently reacquire
@@ -102,21 +120,23 @@ async function start(c,initialize,release){
   try{
    const pre=await gas('journal_read',{owner});
    const bootstrap=model.initialize(c.bootstrap);
-   if(pre.generation!==c.generation||pre.authority!=='distributor'||pre.mode!=='staging-isolated'||!bootstrap.ok||
+   if(pre.generation!==c.generation||pre.authority!=='distributor'||pre.mode!==remoteMode(c)||!bootstrap.ok||
       !eq(pre.confirmed,bootstrap.envelope)||!Array.isArray(pre.pending)||pre.pending.length||pre.blocked||
       (pre.claimed&&pre.claimedOwner!==owner))throw Error('remote bootstrap not identical');
   }catch(e){
    if(!(e instanceof RemoteError)||e.reason!=='journal not initialized')throw e;
   }
-  const claimed=await gas('journal_claim',{owner});
-  if(claimed.claimedOwner!==owner||claimed.generation!==c.generation)throw Error('owner claim unconfirmed');
+  if(!rehearsal){
+   const claimed=await gas('journal_claim',{owner});
+   if(claimed.claimedOwner!==owner||claimed.generation!==c.generation)throw Error('owner claim unconfirmed');
+  }
  }
  const readRemote=async()=>verifyRemote(c,await gas('journal_read',{owner}),owner,release);
  let remote;
  try{remote=await readRemote();}
  catch(e){
   if(!initialize||!(e instanceof RemoteError)||e.reason!=='journal not initialized')throw e;
-  await importBootstrap({plan:bootstrapPlan,owner,generation:c.generation,gas});
+  await importBootstrap({plan:bootstrapPlan,owner,generation:c.generation,gas,remoteMode:remoteMode(c)});
   remote=await readRemote();
  }
  let initial;
@@ -129,8 +149,20 @@ async function start(c,initialize,release){
  const clients=new Set();
  let blocked=remote.blocked?'pending conflict':null,recovering=remote.pending.length>0,syncing=false,closed=false;
  let displayCursor=Date.now(),display=null,historyChanged=null;
- const writer=openStageWriter({directory:c.directory,model,initial,anchor,notify:result=>broadcastCommit(result)});
+ const writer=openStageWriter({directory:c.directory,model,initial,anchor,expectedGenesisDigest:proof?.genesisDigest,notify:result=>broadcastCommit(result)});
  if(writer.status().ackedSeq>anchor.seq){writer.close();throw Error('remote rollback behind durable acknowledgement');}
+ if(rehearsal){
+  try{
+   await gate(initialize?'fenced':'active');
+   if(initialize){
+    // A fenced rehearsal may prepare exactly one verified local manifest,
+    // but never open a listener or accept commands before operator activation.
+    const checked=await readRemote(),state=writer.status();
+    if(state.pending||checked.pendingCount||checked.blocked||state.head.digest!==proof.genesisDigest||checked.confirmed.digest!==proof.genesisDigest||!eq(state.head,checked.confirmed))throw Error('cutover rehearsal preparation unconfirmed');
+    writer.close();console.log('whiteboard cutover rehearsal prepared; listener disabled');return;
+   }
+  }catch(e){writer.close();throw e;}
+ }
  if(release){
   try{
    const status=writer.status();

@@ -84,4 +84,7 @@ test('false progress or seal cannot authorize startup; rejects identity, digest,
   await assert.rejects(execute(p,f.gas),/seal unconfirmed/);
  }
  await assert.rejects(execute({...p,mode:'other'},()=>assert.fail()),/invalid bootstrap transport/);
+ const rehearsal=remote(p);rehearsal.alter((action,r)=>action==='journal_bootstrap_seal'?{...r,mode:'staging-cutover-rehearsal'}:r);
+ await importBootstrap({plan:p,owner,generation,gas:rehearsal.gas,remoteMode:'staging-cutover-rehearsal'});
+ await assert.rejects(importBootstrap({plan:p,owner,generation,gas:()=>assert.fail(),remoteMode:'production'}),/authority/);
 });
