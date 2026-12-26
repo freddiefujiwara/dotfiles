@@ -11,3 +11,4 @@
 .agent/
 .claude/*
 !/.claude/settings.json
+.config/mirascreen/config
