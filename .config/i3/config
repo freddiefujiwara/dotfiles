@@ -224,3 +224,6 @@ bindsym --release Mod4+Shift+s exec --no-startup-id scrot -s ~/Pictures/screensh
 
 exec_always --no-startup-id xinput set-prop "SYNA8006:00 06CB:CD8B Touchpad" "libinput Natural Scrolling Enabled" 1
 bindsym Mod4+m exec --no-startup-id ~/.bin/muse-talk.sh now
+
+# faceboard
+exec --no-startup-id ~/.bin/faceboard-serve.sh
