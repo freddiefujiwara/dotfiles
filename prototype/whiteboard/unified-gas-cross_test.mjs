@@ -15,10 +15,7 @@ import {cutoverDirectoryDigest} from './cutover-rehearsal-admission.mjs';
 import {createWitnessClient,witnessKeyId} from './production-witness.mjs';
 import {openSyntheticWitnessAuthority} from './durable-witness-authority.mjs';
 
-const source=fs.readFileSync(new URL('../../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
-const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
-assert.ok(start>=0&&end>start);
-const normalize=b=>JSON.parse(JSON.stringify(vm.runInNewContext(source.slice(start,end)+'\nvalidate')(b)));
+import {normalize} from './normalize-board.mjs';
 const model=createJournalModel(normalize);
 const serverFile=fileURLToPath(new URL('../../.bin/whiteboard-unified-server.mjs',import.meta.url));
 const generation='a'.repeat(64),key='journal-internal-'.padEnd(48,'k'),viewToken='synthetic-view-'.padEnd(48,'v');

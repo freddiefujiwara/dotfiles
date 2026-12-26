@@ -1,16 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {prepareUnifiedMigration as prepare,UnifiedMigrationError} from '../prototype/whiteboard/prepare-unified-migration.mjs';
 import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
 
-const source=fs.readFileSync(new URL('../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
-const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
-assert.ok(start>=0&&end>start);
-const validate=vm.runInNewContext(source.slice(start,end)+'\nvalidate');
-const normalize=board=>JSON.parse(JSON.stringify(validate(board)));
+import {normalize} from '../prototype/whiteboard/normalize-board.mjs';
 const model=createJournalModel(normalize);
 const board=text=>normalize({schema:1,demo:true,objects:[{id:'label',type:'text',x:0,y:0,w:100,h:20,color:'#214267',text}]});
 const hash=board=>createHash('sha256').update(JSON.stringify(board)).digest('hex');
