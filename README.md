@@ -144,7 +144,19 @@ This uses `bats`. You need to install it first.
 - This repo is for personal use, but you can read it as an example.
 - Please check the files before you run `setup.sh`.
 
-### Whiteboard unified-record migration: phase 1 shadow checks
+### Whiteboard distributor: legacy writer retired
+
+Production uses the unified distributor/GAS journal. The old
+`.bin/whiteboard-server.mjs` path is an unconditional refusal stub so setup
+can overwrite an installed executable rather than leave a writable old copy.
+The old history queue code is removed. No backup, historical board, archive,
+or migration evidence is deleted. The pure legacy snapshot inspection below
+is retained for cross-version recovery and migration validation.
+
+See [the unified delivery documentation](prototype/whiteboard/UNIFIED-DELIVERY.md)
+for current runtime and historical test-pin guidance.
+
+### Whiteboard unified-record migration: phase 1 shadow checks (historical)
 
 `node --test .test/whiteboard-shadow_test.mjs` runs the isolated, synthetic
 legacy snapshot checks. `.bin/whiteboard-shadow.mjs` is a pure library, not a
@@ -172,7 +184,7 @@ its existing behavior. A later migration must obtain a consistent, complete
 snapshot and resolve every diagnostic before switching write authority. These
 tests do not establish production data readiness or enable a new API.
 
-### Unified whiteboard distributor writer (phase 3 prototype)
+### Unified whiteboard distributor writer (phase 3 prototype, historical)
 
 The optional offline reference model in
 [`prototype/whiteboard/`](prototype/whiteboard/README.md) exercises atomic

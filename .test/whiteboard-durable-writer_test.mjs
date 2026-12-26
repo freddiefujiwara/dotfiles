@@ -3,17 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
 import {openPrototypeWriter as open} from '../prototype/whiteboard/durable-writer.mjs';
 
-const source=fs.readFileSync(new URL('../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
-const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
-assert.ok(start>=0&&end>start);
-const validate=vm.runInNewContext(source.slice(start,end)+'\nvalidate');
-const normalize=b=>JSON.parse(JSON.stringify(validate(b)));
+import {normalize} from '../prototype/whiteboard/normalize-board.mjs';
 const model=createJournalModel(normalize);
 const generation='a'.repeat(64),id=n=>n.toString(16).padStart(64,'0'),opId=n=>'00000000-0000-4000-8000-'+n.toString(16).padStart(12,'0');
 const board=text=>({schema:1,demo:true,objects:[{id:'text',type:'text',x:0,y:0,w:100,h:20,text}]});

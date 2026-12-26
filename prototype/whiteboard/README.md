@@ -1,4 +1,8 @@
-# Phase 3: isolated distributor writer reference
+# Phase 3: isolated distributor writer reference (historical)
+
+The current production design and retired legacy entrypoint are described in
+[UNIFIED-DELIVERY.md](UNIFIED-DELIVERY.md). The phase notes below describe the
+original prototype, not an instruction to reopen legacy authority.
 
 The explicit isolated staging daemon now reuses the durable writer; see
 [UNIFIED-DELIVERY.md](UNIFIED-DELIVERY.md). The legacy service remains unchanged.
@@ -21,8 +25,8 @@ The upstream GAS repository owns the transition contract; the distributor
 prototype owns local durability and projection transport. The checksum test
 prevents accidental drift; future changes require an explicit reviewed pin
 update with matching contract tests. There is no runtime remote import, CI
-network checkout or extra dependency. Tests use the exact existing server
-validator declaration in a VM, not the running server or any secrets.
+network checkout or extra dependency. Tests use the canonical normalization library, with a golden legacy JSON
+shape test, not the running server or any secrets.
 
 ## Commit and projection
 

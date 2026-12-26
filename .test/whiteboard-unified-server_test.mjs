@@ -15,10 +15,7 @@ import {fileURLToPath} from 'node:url';
 import {createJournalModel,latestId} from '../prototype/whiteboard/unified-journal.mjs';
 import {normalize as daemonNormalize} from '../prototype/whiteboard/normalize-board.mjs';
 
-const source=fs.readFileSync(new URL('../.bin/whiteboard-server.mjs',import.meta.url),'utf8');
-const start=source.indexOf('function validate(s)'),end=source.indexOf('\nconst clients',start);
-assert.ok(start>=0&&end>start);
-const normalize=b=>JSON.parse(JSON.stringify(vm.runInNewContext(source.slice(start,end)+'\nvalidate')(b)));
+const normalize=daemonNormalize;
 const model=createJournalModel(normalize);
 const serverFile=fileURLToPath(new URL('../.bin/whiteboard-unified-server.mjs',import.meta.url));
 const generation='a'.repeat(64),key='journal-internal-'.padEnd(48,'k'),viewToken='synthetic-view-'.padEnd(48,'v');
@@ -216,7 +213,14 @@ test('HTTP read and durable SSE publication precede async GAS projection; one or
  assert.equal(initial.unified,true);assert.equal(initial.latestId,null);assert.equal(initial.seq,0);
  checkError(await f.http({action:'read_view',token:'wrong'}));
  checkError(await f.http({action:'journal_apply',key,op:publish(genesis,1,'secret key is not a viewer')}));
- checkError(await f.api('publish_view',{board:board('legacy bypass')}));
+ // Retired payloads cannot bypass the canonical op CAS, including old
+ // restore/prepare paths. Named aliases are safe only with a complete op.
+ for(const action of ['publish_view','write_view','insert_history','history_update','delete_history',
+  'history_prepare_edit','prepare_history_delete','history_restore_info','history_restore_live']){
+  checkError(await f.api(action,{board:board('legacy bypass'),id:id(1),postId:opId(1),submittedAt:Date.now()}),'canonical operation required');
+ }
+ assert.deepEqual(f.readDisk().head,genesis);
+ assert.equal(f.gas.state.projects.length,0);
  const p=publish(genesis,1,'first');
  f.gas.state.hold=true;
  const committed=await apply(f,genesis,p);

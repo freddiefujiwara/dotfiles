@@ -2,18 +2,30 @@
 
 The active production design is the explicit two-system distributor/GAS
 path described below. No production endpoint or board is configured by
-default. The legacy server is retained as a fenced compatibility/reference
-fixture for old migration, stage, and cross-repository tests; it is not an
-additional production writer. Never restart it against the unified data.
-Earlier isolated-stage and witness sections are retained as regression
-and migration documentation, not as production deployment requirements.
+default. The legacy server is retired: its old executable entrypoint now exits
+unconditionally before reading configuration or opening a socket. The old
+queue implementation is removed. Installing the stub replaces older copied
+executables without modifying the old private data or backup. A live process
+from an older checkout must remain stopped; existing installed copies must
+be replaced through a separately approved deployment of the repository.
+Earlier isolated-stage and witness sections are historical regression and
+migration documentation, not current deployment instructions. They describe
+older commits where an old writer still existed; those operational paths
+are no longer available from the current checkout.
 
 Run the unified daemon from a full reviewed checkout. Its canonical board
 normalization is shared with the migration dry-run in
 `prototype/whiteboard/normalize-board.mjs`. Any future cross-repository
 sparse-checkout pin of this revision or later must include that module
 alongside the other `prototype/whiteboard/*.mjs` runtime dependencies.
-Historical pins of older commits do not need to change.
+Historical pins of older commits do not need to change: those commits
+still contain the old server and their exact checksums. On a future pin update,
+remove legacy executable/hash requirements and source-slicing of its validator;
+use the shared normalization module and update sparse paths/checksums together.
+Old-protocol CITs should either remain explicitly historical or be replaced with
+canonical journal and retired-entrypoint tests; do not point them at the stub as
+though it still served old HTTP. The live service continues to run the
+unified entrypoint from the repository checkout.
 
 Local tests (synthetic loopback only, no account required):
 
@@ -23,8 +35,8 @@ python3 .test/whiteboard-server_test.py
 python3 .test/whiteboard-unified-server_test.py
 ```
 
-The Python tests cover the retained legacy protocol and the unified
-distributor's authenticated HTTP/API, canonical projection, orientation,
+The Python tests cover rejection at the retired entrypoint without archive
+mutation, and the unified distributor's authenticated HTTP/API, canonical projection, orientation,
 stable-ID edit, delete/tombstone, and durable restart. The ordinary
 repository test runner runs both.
 
