@@ -10,6 +10,7 @@ echo "$@"
 EOF
   chmod +x "$TEST_DIR/bin/nmcli"
   export HOME="$TEST_DIR/home"
+  export XDG_CONFIG_HOME="$TEST_DIR/home/.config"
   export PATH="$TEST_DIR/bin:$PATH"
 }
 teardown() { rm -rf "$TEST_DIR"; }
