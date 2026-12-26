@@ -1,0 +1,11 @@
+[Unit]
+Description=faceboard display server
+
+[Service]
+Environment=PATH=%h/.local/opt/node24/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/faceboard serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
