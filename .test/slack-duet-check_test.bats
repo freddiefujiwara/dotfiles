@@ -163,11 +163,14 @@ LAST_TS=999.000009"
     'Bash(gh pr close:*)' 'Bash(gh pr comment:*)' 'Bash(gh pr review:*)' \
     'Bash(node:*)' 'Bash(python3:*)' 'Bash(make:*)' 'Bash(clasp:*)' \
     'Bash(rm:*)' 'Bash(chmod:*)' 'Bash(cat:*)' 'Bash(head:*)' 'Bash(tail:*)' \
-    'Bash(tmux:*)' 'Bash(systemctl --user:*)' 'Bash(journalctl:*)'; do
+    'Bash(tmux:*)' 'Bash(systemctl --user:*)' 'Bash(journalctl:*)' \
+    'Bash(npm:*)' 'Bash(git:*)'; do
     [[ "$output" == *"$tool"* ]]
   done
   run bash "$SCRIPT"
   [ "$status" -eq 0 ]
   grep -F 'Bash(gh api:*)' "$FAKE_CLAUDE_ARGS"
   grep -F 'Bash(systemctl --user:*)' "$FAKE_CLAUDE_ARGS"
+  grep -F 'Bash(npm:*)' "$FAKE_CLAUDE_ARGS"
+  grep -F 'Bash(git:*)' "$FAKE_CLAUDE_ARGS"
 }
