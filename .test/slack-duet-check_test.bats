@@ -153,3 +153,21 @@ LAST_TS=999.000009"
   grep -F 'Bash(gh pr checks:*)' "$FAKE_CLAUDE_ARGS"
   grep -F 'mcp__claude_ai_Google_Drive__read_file_content' "$FAKE_CLAUDE_ARGS"
 }
+
+@test "allowed tools include expanded Duet permissions" {
+  run bash "$SCRIPT" --dry-run
+  [ "$status" -eq 0 ]
+  for tool in \
+    'Bash(gh api:*)' 'Bash(gh workflow run:*)' \
+    'Bash(gh issue list:*)' 'Bash(gh issue view:*)' 'Bash(gh issue create:*)' 'Bash(gh issue comment:*)' \
+    'Bash(gh pr close:*)' 'Bash(gh pr comment:*)' 'Bash(gh pr review:*)' \
+    'Bash(node:*)' 'Bash(python3:*)' 'Bash(make:*)' 'Bash(clasp:*)' \
+    'Bash(rm:*)' 'Bash(chmod:*)' 'Bash(cat:*)' 'Bash(head:*)' 'Bash(tail:*)' \
+    'Bash(tmux:*)' 'Bash(systemctl --user:*)' 'Bash(journalctl:*)'; do
+    [[ "$output" == *"$tool"* ]]
+  done
+  run bash "$SCRIPT"
+  [ "$status" -eq 0 ]
+  grep -F 'Bash(gh api:*)' "$FAKE_CLAUDE_ARGS"
+  grep -F 'Bash(systemctl --user:*)' "$FAKE_CLAUDE_ARGS"
+}
