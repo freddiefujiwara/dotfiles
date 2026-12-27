@@ -11,6 +11,7 @@
 #   - 本人指示（2026-12-21）で、PRマージ・Gmail送信/返信・ファイル編集
 #     （Read/Edit/Write）・curl・PR作成・テスト実行・git操作（clone含む）も許可し、
 #     開発の一連の流れが自動応答で回る形にする
+#   - 本人指示（2026-12-27）で Bash(npm:*)・Bash(git:*) も追加する
 # 設定:
 #   - ~/.config/slack-duet-check/channel-id に #duet のチャンネルID（mode 600）
 #     ※ チャンネルIDをこのスクリプト（dotfiles収録候補）に直接書かないため
