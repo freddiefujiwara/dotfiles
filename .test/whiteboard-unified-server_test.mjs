@@ -273,6 +273,77 @@ test('HTTP read and durable SSE publication precede async GAS projection; one or
  assert.ok(f.gas.state.requests.every(req=>req.key===key&&req.generation===generation&&req.token===undefined));
 });
 
+// Raw 04A1 Faceboard idle fixture from public/initial-boards.js at
+// 11b3f64093b703bec6df4a1b805517ca8feabf75. Digest independently measured
+// using board-json@1.0.1's public package validator.
+const idleV2=JSON.parse(fs.readFileSync(new URL('./fixtures/whiteboard-idle-board-v2.json',import.meta.url),'utf8'));
+const idleDigest='aeeb05072d863f6663a522b940a871b7a87045a3d24e8e61fdde631933ccacdc';
+const digestBoard=b=>createHash('sha256').update(JSON.stringify(b)).digest('hex');
+
+test('v1 byte digest including historical lenient image input stays unchanged',()=>{
+ const v1={demo:true,schema:1,ignored:'extra',objects:[
+  {type:'image',id:'img',x:10,y:2,w:3,h:4,src:'data:image/png;base64,A',text:'古い\r\n図',ignored:true},
+  {id:'rect',type:'rect',x:0,y:0,w:1200,h:675,animation:{bad:true}}
+ ],orientation:'portrait'};
+ const canonical=normalize(v1);
+ assert.equal(digestBoard(canonical),'74b6d6faf3e19aafb5accdad33146d40198c9e0ba2c4ff61b4a85af00e4bd49f');
+ assert.deepEqual(normalize(canonical),canonical);
+ assert.throws(()=>normalize({...v1,schema:2})); // strict v2 image rule
+});
+
+test('v2 canonical hash, animation defaults, shapes and invalid payloads match package rules',()=>{
+ const canonical=normalize(idleV2);
+ assert.equal(canonical.objects.length,15);
+ assert.equal(digestBoard(canonical),idleDigest);
+ assert.equal(JSON.stringify(normalize(canonical)),JSON.stringify(canonical));
+ assert.ok(canonical.objects.some(o=>o.type==='ellipse'));
+ const base={id:'shape',type:'polygon',x:0,y:0,w:30,h:40,points:[[0,0],[1,0],[1,1]]};
+ const animation={durationMs:100, keyframes:[{t:0},{t:100,opacity:0}]};
+ const make=o=>({schema:2,demo:true,objects:[o]});
+ const polygon=normalize(make({...base,animation})).objects[0];
+ assert.deepEqual(polygon.points,base.points);
+ assert.deepEqual(polygon.animation,{durationMs:100,iterations:1,keyframes:[
+  {t:0,translateX:0,translateY:0,scaleX:1,scaleY:1,rotation:0,opacity:1},
+  {t:100,translateX:0,translateY:0,scaleX:1,scaleY:1,rotation:0,opacity:0}
+ ]});
+ for(const invalid of [
+  {...idleV2,schema:3},{...idleV2,orientation:'square'},
+  {...idleV2,objects:[...idleV2.objects,idleV2.objects[0]]},
+  make({...base,points:[[0,0],[1,1],[0,1],[1,0]]}),
+  make({...base,animation:{...animation,unknown:true}}),
+  make({...base,animation:{...animation,keyframes:[{t:0},{t:100,opacity:2}]}}),
+  make({...base,animation:{...animation,keyframes:[{t:0},{t:100,src:'data:image/png;base64,AAAA'}]}}),
+  make({...base,type:'image',src:'https://example.invalid/image.png'}),
+  make({...base,type:'image',src:'data:image/png;base64,A'}),
+ ]) assert.throws(()=>normalize(invalid));
+ const source='data:image/png;base64,'+'A'.repeat(119960);
+ const image={id:'img',type:'image',x:0,y:0,w:20,h:20,src:source};
+ assert.throws(()=>normalize({schema:2,demo:true,objects:Array.from({length:17},(_,i)=>({...image,id:'img-'+i}))}),/capacity/);
+});
+
+test('v2 idle board publishes through authenticated CAS, projects exact digest and survives restart',async t=>{
+ const f=await fixture(t);f.launch();await f.ready();
+ const p=command(genesis,'publish',id(1),1,{board:idleV2,evictId:null});
+ checkError(await f.http({action:'journal_apply',token:'wrong',op:p}));
+ assert.deepEqual(f.readDisk().head,genesis);
+ checkError(await f.api('journal_apply',{op:{...p,board:{...idleV2,schema:3}}}),'invalid board');
+ assert.deepEqual(f.readDisk().head,genesis);
+ const head=await apply(f,genesis,p);
+ const stored=head.state.records[0];
+ assert.equal(stored.contentId,idleDigest);
+ assert.equal(digestBoard((await f.api('history_get',{id:id(1)})).entry.board),idleDigest);
+ assert.equal(digestBoard((await f.api('read_view')).board),idleDigest);
+ const stale=command(genesis,'insert',id(2),2,{board:idleV2});
+ checkError(await f.api('journal_apply',{op:stale}),'snapshot conflict');
+ assert.equal((await f.api('journal_apply',{op:p})).duplicate,true);
+ await eventually(()=>f.readDisk().ackedSeq===1,'v2 confirmed projection');
+ assert.deepEqual(f.gas.state.confirmed,head);
+ assert.equal(f.gas.state.projects.length,1);
+ await f.stop();f.launch({bootstrap:false});await f.ready();
+ assert.deepEqual(f.readDisk().head,head);
+ assert.equal(digestBoard((await f.api('read_view')).board),idleDigest);
+});
+
 test('queued commits survive a process restart, exact duplicates converge, conflicting acknowledgement retains FIFO',async t=>{
  const f=await fixture(t);f.launch();await f.ready();
  f.gas.state.badAck=true;
