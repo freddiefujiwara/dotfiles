@@ -1,4 +1,5 @@
 import importlib.util, io, json, pathlib, tempfile, unittest
+from datetime import datetime, timezone
 
 spec = importlib.util.spec_from_file_location(
     "urlfetch_stats", pathlib.Path(__file__).parent.parent / ".bin/urlfetch-stats.py")
@@ -41,6 +42,7 @@ class T(unittest.TestCase):
         r = mod.aggregate([{"name": "a"}, {"name": "bad"}], fake)
         self.assertEqual(r["totals"], {"2026-12-22": 5})
         self.assertEqual(r["rows"][1]["error"], "RuntimeError")
+        self.assertEqual(r["missing"], ["bad"])
     def test_main(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d) / "c.json"
@@ -52,6 +54,142 @@ class T(unittest.TestCase):
             def boom(e): raise ValueError()
             rc = mod.main(config_path=p, fetch_fn=boom, out=out)
             self.assertEqual(rc, 1); self.assertIn("error=ValueError", out.getvalue())
+
+class PacificDate(unittest.TestCase):
+    def test_winter_boundary(self):
+        # 07:59Z is 23:59 PST on the previous day; 08:00Z is midnight PST.
+        self.assertEqual(mod.pacific_today(datetime(2026, 12, 28, 7, 59, tzinfo=timezone.utc)), "2026-12-27")
+        self.assertEqual(mod.pacific_today(datetime(2026, 12, 28, 8, 0, tzinfo=timezone.utc)), "2026-12-28")
+    def test_summer_boundary(self):
+        # PDT is UTC-7: 06:59Z is still the previous day.
+        self.assertEqual(mod.pacific_today(datetime(2026, 7, 1, 6, 59, tzinfo=timezone.utc)), "2026-06-30")
+        self.assertEqual(mod.pacific_today(datetime(2026, 7, 1, 7, 0, tzinfo=timezone.utc)), "2026-07-01")
+    def test_fallback_matches_zoneinfo(self):
+        from zoneinfo import ZoneInfo
+        for day in ("2026-01-15", "2026-03-08", "2026-07-04", "2026-11-01", "2026-12-28"):
+            d = datetime.strptime(day, "%Y-%m-%d").date()
+            expected = -7 if mod._nth_sunday(d.year, 3, 2) <= d < mod._nth_sunday(d.year, 11, 1) else -8
+            self.assertEqual(mod._pacific_offset(d).total_seconds() / 3600, expected)
+        self.assertEqual(mod.pacific_today(datetime(2026, 3, 8, 10, 0, tzinfo=timezone.utc)),
+                         datetime(2026, 3, 8, 10, 0, tzinfo=timezone.utc).astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d"))
+
+class Thresholds(unittest.TestCase):
+    def test_boundaries(self):
+        self.assertIsNone(mod.threshold_for(9999))
+        self.assertEqual(mod.threshold_for(10000), (10000, 50))
+        self.assertEqual(mod.threshold_for(13999), (10000, 50))
+        self.assertEqual(mod.threshold_for(14000), (14000, 70))
+        self.assertEqual(mod.threshold_for(17000), (17000, 85))
+        self.assertEqual(mod.threshold_for(20000), (17000, 85))
+
+class Missing(unittest.TestCase):
+    def test_missing_is_a_lower_bound(self):
+        def fake(e):
+            if e["name"] == "bad": raise RuntimeError("x")
+            return {"counts": {"2026-12-22": 5}}
+        entries = [{"name": "a"}, {"name": "bad"}]
+        r = mod.aggregate(entries, fake)
+        self.assertEqual(r["missing"], ["bad"])
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "c.json"; p.write_text(json.dumps(entries))
+            rc = mod.main(config_path=p, fetch_fn=fake, out=out)
+        text = out.getvalue()
+        self.assertIn("TOTAL 2026-12-22>=5", text)
+        self.assertIn("lower bound", text)
+        self.assertEqual(rc, 1)
+
+class Warn(unittest.TestCase):
+    NOW = datetime(2026, 12, 28, 20, 0, tzinfo=timezone.utc)  # 12:00 PST on 12-28
+
+    def _run(self, d, totals, warn=True, missing=(), command="cat >/dev/null", now=None):
+        entries = [{"name": n} for n in totals] + [{"name": n} for n in missing]
+        cfg = pathlib.Path(d) / "config.json"
+        cfg.write_text(json.dumps(entries))
+        def fake(e):
+            if e["name"] in missing: raise RuntimeError("x")
+            return {"counts": {"2026-12-28": totals[e["name"]]}}
+        out = io.StringIO()
+        rc = mod.main(config_path=cfg, fetch_fn=fake, out=out, now=now or self.NOW,
+                      state_path=pathlib.Path(d) / "alerts.json", warn=warn,
+                      alert_command=command)
+        return rc, out.getvalue(), pathlib.Path(d) / "alerts.json"
+
+    def test_alerts_once_per_threshold(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, text, state = self._run(d, {"a": 9000, "b": 1500})
+            self.assertEqual(rc, 0)
+            self.assertIn("ALERT 2026-12-28 50% sent", text)
+            self.assertEqual(json.loads(state.read_text())["alerts"]["2026-12-28"], [50])
+            rc, text, state = self._run(d, {"a": 9000, "b": 1500})
+            self.assertNotIn("ALERT", text)
+            rc, text, state = self._run(d, {"a": 13000, "b": 1500})
+            self.assertIn("ALERT 2026-12-28 70% sent", text)
+            self.assertEqual(json.loads(state.read_text())["alerts"]["2026-12-28"], [50, 70])
+    def test_below_threshold_is_silent(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, text, state = self._run(d, {"a": 5000})
+            self.assertEqual(rc, 0); self.assertNotIn("ALERT", text); self.assertFalse(state.exists())
+    def test_missing_entry_does_not_hide_a_crossing(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, text, state = self._run(d, {"a": 17000}, missing=("social-gas",))
+            self.assertEqual(rc, 1)
+            self.assertIn("ALERT 2026-12-28 85% sent", text)
+            self.assertIn("未取得: social-gas", text)
+            self.assertIn("下限", text)
+    def test_delivery_failure_is_not_recorded(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, text, state = self._run(d, {"a": 10500}, command="false")
+            self.assertEqual(rc, 3); self.assertIn("not delivered", text); self.assertFalse(state.exists())
+    def test_dry_run_sends_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            entries = [{"name": "a"}]
+            cfg = pathlib.Path(d) / "config.json"; cfg.write_text(json.dumps(entries))
+            out = io.StringIO()
+            rc = mod.main(config_path=cfg, fetch_fn=lambda e: {"counts": {"2026-12-28": 12000}},
+                          out=out, now=self.NOW, state_path=pathlib.Path(d) / "alerts.json",
+                          warn=True, alert_command="cat >/dev/null", dry_run=True)
+            self.assertIn("[dry-run]", out.getvalue())
+            self.assertFalse((pathlib.Path(d) / "alerts.json").exists())
+    def test_uses_pacific_date_not_utc(self):
+        # 07:00Z on 12-28 is still 12-27 in Pacific time, so a 12-27 crossing is
+        # evaluated against that date and the 12-28 key is not alerted.
+        with tempfile.TemporaryDirectory() as d:
+            entries = [{"name": "a"}]
+            cfg = pathlib.Path(d) / "config.json"; cfg.write_text(json.dumps(entries))
+            out = io.StringIO()
+            mod.main(config_path=cfg, fetch_fn=lambda e: {"counts": {"2026-12-27": 12000}},
+                     out=out, now=datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc),
+                     state_path=pathlib.Path(d) / "alerts.json", warn=True,
+                     alert_command="cat >/dev/null")
+            self.assertIn("ALERT 2026-12-27 50% sent", out.getvalue())
+
+class AlertText(unittest.TestCase):
+    def test_format(self):
+        result = {"rows": [{"name": "ai-gas", "counts": {"2026-12-28": 9000}, "error": None},
+                           {"name": "reader-gas", "counts": {"2026-12-28": 1200}, "error": None}],
+                  "totals": {"2026-12-28": 10200}, "missing": []}
+        text = mod.format_alert("2026-12-28", 10200, 10000, 50, result)
+        self.assertIn("2026-12-28", text); self.assertIn("10,200", text)
+        self.assertIn("50%", text); self.assertIn("ai-gas", text)
+    def test_format_with_missing(self):
+        result = {"rows": [{"name": "ai-gas", "counts": {"2026-12-28": 10200}, "error": None}],
+                  "totals": {"2026-12-28": 10200}, "missing": ["social-gas"]}
+        text = mod.format_alert("2026-12-28", 10200, 10000, 50, result)
+        self.assertIn("未取得: social-gas", text); self.assertIn("下限", text)
+
+class State(unittest.TestCase):
+    def test_prunes_old_days(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "alerts.json"
+            mod.save_state({"alerts": {"2026-12-01": [50], "2026-12-27": [50, 70]}}, p, today="2026-12-28")
+            data = json.loads(p.read_text())
+            self.assertEqual(sorted(data["alerts"]), ["2026-12-27"])
+            self.assertEqual(data["alerts"]["2026-12-27"], [50, 70])
+    def test_corrupt_state_is_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "alerts.json"; p.write_text("{not json")
+            self.assertEqual(mod.load_state(p), {"alerts": {}})
 
 if __name__ == "__main__":
     unittest.main()
