@@ -61,6 +61,33 @@ systemctl --user daemon-reload && systemctl --user start ze-group-fake-slack-sta
 node prototype/ze-group/staging/live-check.mjs ~/.config/ze-group-staging/config.json ~/.config/ze-group-staging/viewer-token <phase>
 ```
 
+### Staging against the real Slack API (read only, one test thread)
+
+Needs a dedicated read-only app (bot scope `groups:history` only, no `chat:write`) that is a
+member of one private test channel only, and its token in `secrets.json` (0600) via
+`set-slack-token.py`. The token is never printed, put in argv, env or logs.
+
+```sh
+# config.json (0600): slackApiBase=https://slack.com/api, allowChannels=[<test channel>] only,
+# a fresh dataDir, pollIntervalMs=20000, reconcileIntervalMs=900000. Keep a backup of the old file.
+systemctl --user stop ze-group-fake-slack-staging
+systemctl --user restart ze-group@staging            # staging only; production untouched
+R="node prototype/ze-group/staging/real-check.mjs ~/.config/ze-group-staging/config.json ~/.config/ze-group-staging/viewer-token"
+$R watch <channel> <thread_ts>          # watch, idempotent re-watch, deny unsigned/other room/other channel, compare
+$R sse <channel> <thread_ts>            # connect, drop, reconnect; resume after_seq
+systemctl --user restart ze-group@staging
+$R after-restart <channel> <thread_ts> <head_seq from watch>
+journalctl --user -u ze-group@staging --no-pager -o cat | grep -c xox   # expect 0
+```
+
+`real-check.mjs` refuses to run unless the instance allows exactly that one channel and one
+room. 429 / partial / failed reads are exercised only against the fake Slack (unit tests and
+`live-check.mjs fail`); they are not induced on the real API.
+
+Tear-down after QA: stop `ze-group@staging`, restore the fake-Slack `config.json` backup,
+remove the real `slackToken` from `secrets.json`, delete the staging-real data dir, then
+(owner) uninstall the app / revoke its token and archive the test channel.
+
 ## Cut-over (production). Each step needs separate approval; none has been done.
 
 1. Merge this PR. `setup.sh` does not install the unit.
