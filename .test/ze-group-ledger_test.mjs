@@ -54,7 +54,9 @@ test('resend is idempotent; fingerprint mismatch is 409; slack_ts unique per cha
   assert.equal(again.duplicate, true); assert.equal(l.head(ROOM), 1);
   assert.equal(l.upsert({...m, body: 'tampered'}).status, 409);
   assert.equal(l.upsert({...m, author: 'muse'}).status, 409);
-  assert.equal(l.upsert({...m, client_message_id: 'other-id-0001'}).status, 409);
+  // 02 v1 §3: same slack_ts under another client_message_id merges (stored id kept).
+  const merged = l.upsert({...m, client_message_id: 'other-id-0001'});
+  assert.equal(merged.duplicate, true); assert.equal(merged.message.client_message_id, m.client_message_id);
   assert.equal(l.upsert({...msg(), client_message_id: m.client_message_id}).status, 409);
   assert.equal(l.head(ROOM), 1);
 });
@@ -83,7 +85,7 @@ test('survives restart, drops a torn tail, rejects a sequence gap', () => {
   assert.equal(r.head(ROOM), 3); assert.equal(r.list(ROOM).messages.length, 2);
   assert.equal(r.list(ROOM).messages.find(x => x.slack_ts === m.slack_ts).body, 'e');
   assert.equal(r.upsert(m).duplicate, true);
-  const g = dir(); fs.writeFileSync(path.join(g, `${ROOM}.jsonl`), JSON.stringify({seq: 2, row: msg()}) + '\n');
+  const g = dir(); fs.writeFileSync(path.join(g, `${ROOM}.jsonl`), JSON.stringify({seq: 2, kind: 'create', row: msg()}) + '\n');
   assert.throws(() => openLedger(g).head(ROOM), /sequence gap/);
 });
 
