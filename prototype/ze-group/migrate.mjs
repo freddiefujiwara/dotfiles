@@ -176,11 +176,12 @@ function parseArgs(argv) {
   return o;
 }
 
-export function slackWebReplies(token, fetchImpl = fetch) {
-  return async ({channel, ts, cursor}) => {
+export function slackWebReplies(token, fetchImpl = fetch, base = 'https://slack.com/api') {
+  return async ({channel, ts, cursor, oldest}) => {
     const q = new URLSearchParams({channel, ts, limit: '200', inclusive: 'true'});
     if (cursor) q.set('cursor', cursor);
-    const res = await fetchImpl(`https://slack.com/api/conversations.replies?${q}`, {headers: {authorization: `Bearer ${token}`}, signal: AbortSignal.timeout(30000)});
+    if (oldest) q.set('oldest', oldest);
+    const res = await fetchImpl(`${base}/conversations.replies?${q}`, {headers: {authorization: `Bearer ${token}`}, signal: AbortSignal.timeout(30000)});
     if (res.status === 429) throw Object.assign(Error('rate limited'), {status: 429, retryAfter: Number(res.headers.get('retry-after')) || null});
     if (!res.ok) throw Object.assign(Error('http'), {status: res.status});
     const body = await res.json();

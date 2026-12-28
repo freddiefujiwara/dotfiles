@@ -18,4 +18,12 @@ SLACK_BOT_TOKEN=... node prototype/ze-group/migrate.mjs --dir <ledger> --room <r
 #   add: --apply --snapshot-dir <dir>      |   or: --dir <ledger> --rollback <dir>/<room>.<stamp>.json
 ```
 
-Not wired into systemd or any production service. Tests: `node --test .test/ze-group-ledger_test.mjs .test/ze-group-migrate_test.mjs`.
+- `service.mjs` (04 live) runs as one process: ledger, HTTP/SSE and Slack collection.
+  - HMAC-signed `POST /rooms/:id/watch` and `/final`.
+  - Incremental poll, plus a full-page reconcile every 15 min, on watch, before final, at restart and before a watch stops.
+  - Watches are persisted. `allowRooms`/`allowChannels` keep instances isolated, and `enabled:false` is a kill switch.
+  - Logs carry counts only.
+  - Unit: `systemd/ze-group@.service`, which setup.sh does not install. Staging helpers are in `staging/`.
+  - See **RUNBOOK.md** for the connection spec, cut-over steps and rollback.
+
+No production instance exists. Tests: `node --test .test/ze-group-ledger_test.mjs .test/ze-group-migrate_test.mjs .test/ze-group-service_test.mjs`.
