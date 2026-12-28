@@ -8,7 +8,9 @@ export const STOP_AFTER_START_MS = 48 * 60 * 60 * 1000;
 
 // Map one Slack message to the ledger shape. `authorOf` decides user/muse/instinct/duet
 // from bot/user ids; unknown senders are recorded as 'user'.
-export function fromSlack({room_id, channel_id, message, authorOf}) {
+// 02 v1 §3: Slack-originated rows are keyed `slack:<channel_id>:<slack_ts>`; Slack's own
+// client_msg_id is not relied on (a GAS-posted row with another id merges by slack_ts).
+export function fromSlack({room_id, channel_id, message, authorOf, observedAt = () => new Date().toISOString()}) {
   if (!message || !TS.test(message.ts ?? '')) return null;
   const deleted = message.subtype === 'message_deleted' || message.subtype === 'tombstone';
   const edited = message.edited?.ts && TS.test(message.edited.ts) ? new Date(tsMs(message.edited.ts)).toISOString() : null;
@@ -16,13 +18,13 @@ export function fromSlack({room_id, channel_id, message, authorOf}) {
     room_id, channel_id,
     slack_ts: message.ts,
     thread_ts: message.thread_ts && message.thread_ts !== message.ts ? message.thread_ts : null,
-    client_message_id: message.client_msg_id ?? `slack:${channel_id}:${message.ts}`,
+    client_message_id: `slack:${channel_id}:${message.ts}`,
     author: authorOf(message),
     body: deleted ? '' : String(message.text ?? ''),
     attachments: (message.files ?? []).map(f => ({id: f.id, name: f.name, mimetype: f.mimetype})),
     created_at: new Date(tsMs(message.ts)).toISOString(),
     edited_at: edited,
-    deleted_at: deleted ? new Date().toISOString() : null,
+    deleted_at: deleted ? observedAt() : null,
   };
 }
 

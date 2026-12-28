@@ -69,6 +69,8 @@ export function normalizeMessage(input) {
 }
 
 const slackKey = (channel, ts) => `${channel}:${ts}`;
+export const ENVELOPE_V = 1;
+export const KINDS = new Set(['create', 'edit', 'delete', 'delivery']);
 
 export function openLedger(dir, {now = () => new Date().toISOString()} = {}) {
   const st = fs.statSync(dir);
@@ -87,6 +89,10 @@ export function openLedger(dir, {now = () => new Date().toISOString()} = {}) {
       if (lines.at(-1) !== '') lines.pop();
       for (const line of lines.filter(Boolean)) {
         const e = JSON.parse(line);
+        // 02 v1: a missing `v` is v1 (pre-envelope lines); anything newer, an unknown
+        // kind or a seq gap means we cannot interpret the file safely: fail closed.
+        if ((e.v ?? 1) !== ENVELOPE_V) throw Error('unsupported ledger version');
+        if (!KINDS.has(e.kind)) throw Error('unknown ledger kind');
         if (e.seq !== r.seq + 1) throw Error('ledger sequence gap');
         replay(r, e);
       }
@@ -107,7 +113,7 @@ export function openLedger(dir, {now = () => new Date().toISOString()} = {}) {
   }
 
   function append(r, row, fp, kind) {
-    const e = {seq: r.seq + 1, kind, at: now(), fingerprint: fp, row};
+    const e = {v: ENVELOPE_V, seq: r.seq + 1, kind, at: now(), fingerprint: fp, row};
     const fd = fs.openSync(r.file, 'a', 0o600);
     try { fs.writeSync(fd, JSON.stringify(e) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     replay(r, e);
@@ -126,8 +132,11 @@ export function openLedger(dir, {now = () => new Date().toISOString()} = {}) {
     const fp = fingerprint(m);
     const byClient = r.byClient.get(m.client_message_id);
     const bySlack = r.bySlack.get(slackKey(m.channel_id, m.slack_ts));
+    // A client_message_id may only ever name one Slack message.
     if (byClient && bySlack !== byClient) return {ok: false, status: 409, error: 'client_message_id conflict'};
-    if (bySlack && bySlack.client_message_id !== m.client_message_id) return {ok: false, status: 409, error: 'slack_ts conflict'};
+    // 02 v1 §3: same (channel_id, slack_ts) under another client_message_id is the same
+    // message (GAS POST first, Slack collection later). Keep the stored id.
+    if (bySlack && bySlack.client_message_id !== m.client_message_id) m.client_message_id = bySlack.client_message_id;
     const prev = bySlack;
     if (prev && (prev.author !== m.author || prev.thread_ts !== m.thread_ts)) return {ok: false, status: 409, error: 'fingerprint mismatch'};
     if (!prev) return {ok: true, status: 201, duplicate: false, message: append(r, m, fp, 'create')};
@@ -149,6 +158,21 @@ export function openLedger(dir, {now = () => new Date().toISOString()} = {}) {
     if (!replayOfCreate && !replayOfEdit) return {ok: false, status: 409, error: 'fingerprint mismatch'};
     return {ok: true, status: 200, duplicate: true, message: view(prev)};
   }
+
+  // Reconciliation: a known message is absent from a complete Slack read. Sticky tombstone;
+  // a second call is a no-op (no seq consumed).
+  function tombstone({room_id, channel_id, slack_ts, deleted_at}) {
+    if (!validRoom(room_id) || !iso(deleted_at)) return {ok: false, status: 400, error: 'invalid tombstone'};
+    const r = room(room_id), prev = r.bySlack.get(slackKey(channel_id, slack_ts));
+    if (!prev) return {ok: false, status: 404, error: 'unknown message'};
+    if (prev.deleted_at) return {ok: true, status: 200, duplicate: true, message: view(prev)};
+    const next = {...prev, body: '', attachments: [], deleted_at};
+    delete next.seq; delete next.fingerprint;
+    return {ok: true, status: 200, duplicate: false, message: append(r, next, prev.fingerprint, 'delete')};
+  }
+
+  // Read-only view of every row in a room (latest state), for reconciliation.
+  const rowsOf = room_id => room(room_id).rows.map(view);
 
   // Metadata-only callback path (GAS ⇄ ze): marker/delivery, never body.
   function setDelivery({room_id, client_message_id, delivery, marker}) {
@@ -183,5 +207,5 @@ export function openLedger(dir, {now = () => new Date().toISOString()} = {}) {
 
   const head = room_id => room(room_id).seq;
   const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
-  return {upsert, setDelivery, findByMarker, list, head, subscribe};
+  return {upsert, tombstone, rowsOf, setDelivery, findByMarker, list, head, subscribe};
 }
