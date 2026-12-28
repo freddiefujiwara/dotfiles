@@ -17,7 +17,13 @@ Run the unified daemon from a full reviewed checkout. Its canonical board
 normalization is shared with the migration dry-run in
 `prototype/whiteboard/normalize-board.mjs`. Any future cross-repository
 sparse-checkout pin of this revision or later must include that module
-alongside the other `prototype/whiteboard/*.mjs` runtime dependencies.
+alongside the other `prototype/whiteboard/*.mjs` runtime dependencies
+and `prototype/whiteboard/vendor/board-json-1.0.1/` validator modules.
+Schema 1 preserves its original normalization and content hash bytes.
+Schema 2 uses the pinned Board JSON 1.0.1 validator, including shapes and
+declarative animation. Its normalized JSON must be byte-identical to GAS.
+The existing HTTP request size limit, authorization, CAS and witness checks
+remain unchanged; the package validator does not expand transport limits.
 Historical pins of older commits do not need to change: those commits
 still contain the old server and their exact checksums. On a future pin update,
 remove legacy executable/hash requirements and source-slicing of its validator;

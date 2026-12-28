@@ -1,6 +1,11 @@
 // Canonical board normalization used by the distributor and migration.
 // Property order is part of the board content hash; preserve the legacy shape.
+import {validateBoard} from './vendor/board-json-1.0.1/validation.mjs';
+
 export function normalize(s) {
+  // Schema 2 uses the shared package contract. Schema 1 must retain its
+  // original property order and historical validation behavior for digests.
+  if (s?.schema === 2) return validateBoard(s);
   if (!s || s.demo !== true || s.schema !== 1 || !Array.isArray(s.objects) || s.objects.length > 50) throw Error('invalid board');
   const orientation = s.orientation;
   if (orientation !== undefined && orientation !== 'landscape' && orientation !== 'portrait') throw Error('invalid orientation');
