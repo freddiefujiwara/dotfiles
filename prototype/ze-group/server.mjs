@@ -19,12 +19,16 @@ function readBody(req) {
   });
 }
 
-export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 25000}) {
+// Optional (live service): `allowRoom(room)` isolates an instance to its rooms; `control`
+// handles HMAC-only POST /rooms/:id/watch and /final; `health()` backs GET /healthz.
+export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 25000, allowRoom = () => true, control = null, health = null}) {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://ze.invalid');
-    const m = /^\/rooms\/([^/]+)\/(messages|events|delivery)$/.exec(url.pathname);
-    if (!m || !validRoom(m[1])) return json(res, 404, {ok: false, error: 'not found'});
+    if (health && req.method === 'GET' && url.pathname === '/healthz') return json(res, 200, health());
+    const m = /^\/rooms\/([^/]+)\/(messages|events|delivery|watch|final)$/.exec(url.pathname);
+    if (!m || !validRoom(m[1]) || !allowRoom(m[1])) return json(res, 404, {ok: false, error: 'not found'});
     const [, room, what] = m;
+    if ((what === 'watch' || what === 'final') && !control) return json(res, 404, {ok: false, error: 'not found'});
     let body = '';
     try { body = await readBody(req); } catch { return json(res, 413, {ok: false, error: 'too large'}); }
     const isGas = 'x-ze-signature' in req.headers;
@@ -40,19 +44,25 @@ export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 2
       return json(res, r.status, r);
     }
     if (req.method === 'GET' && what === 'events') {
-      res.writeHead(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive'});
+      res.writeHead(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no'});
       // Client resumes with GET messages?after_seq=<last seen>; the stream only says "head moved".
-      res.write(`event: head\ndata: ${JSON.stringify({seq: ledger.head(room)})}\n\n`);
-      const off = ledger.subscribe(e => { if (e.room_id === room) res.write(`event: head\ndata: ${JSON.stringify({seq: e.seq})}\n\n`); });
+      // `id:` lets EventSource send Last-Event-ID on reconnect; the head is re-sent on connect anyway.
+      const ev = seq => `id: ${seq}\nevent: head\ndata: ${JSON.stringify({seq})}\n\n`;
+      res.write(`retry: 3000\n${ev(ledger.head(room))}`);
+      const off = ledger.subscribe(e => { if (e.room_id === room) res.write(ev(e.seq)); });
       const hb = setInterval(() => res.write(': hb\n\n'), heartbeatMs);
       res.on('close', () => { off(); clearInterval(hb); });
       return;
     }
-    if (req.method === 'POST' && (what === 'messages' || what === 'delivery')) {
+    if (req.method === 'POST' && ['messages', 'delivery', 'watch', 'final'].includes(what)) {
       if (!isGas) return json(res, 403, {ok: false, error: 'forbidden'});
       let input;
       try { input = JSON.parse(body); } catch { return json(res, 400, {ok: false, error: 'invalid json'}); }
       if (input?.room_id !== room) return json(res, 400, {ok: false, error: 'room mismatch'});
+      if (what === 'watch' || what === 'final') {
+        const r = await control[what](input);
+        return json(res, r.status ?? (r.ok ? 200 : 400), r);
+      }
       const r = what === 'messages' ? ledger.upsert(input) : ledger.setDelivery(input);
       // Callback replies carry metadata only.
       if (r.ok) return json(res, r.status, {ok: true, duplicate: r.duplicate, seq: r.message.seq, delivery: r.message.delivery, marker: r.message.marker});
