@@ -1,0 +1,63 @@
+// HTTP surface of the ze group store (contract 02 draft):
+//   GET  /rooms/:room_id/messages?after_seq=N&limit=50   browser (per-user) or GAS (HMAC)
+//   GET  /rooms/:room_id/events                          SSE: {seq} notifications only, no body
+//   POST /rooms/:room_id/messages                        GAS (HMAC); client_message_id idempotent, 409 on fingerprint mismatch
+//   POST /rooms/:room_id/delivery                        GAS (HMAC); metadata only (marker/delivery)
+// Reads never touch GAS: a page reload costs zero GAS UrlFetch.
+import http from 'node:http';
+import {validRoom} from './ledger.mjs';
+
+const MAX_BODY = 64 * 1024;
+const json = (res, status, obj) => { res.writeHead(status, {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'}); res.end(JSON.stringify(obj)); };
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > MAX_BODY) { reject(Error('too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 25000}) {
+  return http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://ze.invalid');
+    const m = /^\/rooms\/([^/]+)\/(messages|events|delivery)$/.exec(url.pathname);
+    if (!m || !validRoom(m[1])) return json(res, 404, {ok: false, error: 'not found'});
+    const [, room, what] = m;
+    let body = '';
+    try { body = await readBody(req); } catch { return json(res, 413, {ok: false, error: 'too large'}); }
+    const isGas = 'x-ze-signature' in req.headers;
+    const auth = isGas
+      ? verifyHmac({method: req.method, path: url.pathname + url.search, headers: req.headers, body})
+      : authorizeUser(req.headers, room);
+    if (!auth.ok) return json(res, auth.status ?? 401, {ok: false, error: auth.error});
+
+    if (req.method === 'GET' && what === 'messages') {
+      const after = url.searchParams.has('after_seq') ? Number(url.searchParams.get('after_seq')) : 0;
+      const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 50;
+      const r = ledger.list(room, after, limit);
+      return json(res, r.status, r);
+    }
+    if (req.method === 'GET' && what === 'events') {
+      res.writeHead(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive'});
+      // Client resumes with GET messages?after_seq=<last seen>; the stream only says "head moved".
+      res.write(`event: head\ndata: ${JSON.stringify({seq: ledger.head(room)})}\n\n`);
+      const off = ledger.subscribe(e => { if (e.room_id === room) res.write(`event: head\ndata: ${JSON.stringify({seq: e.seq})}\n\n`); });
+      const hb = setInterval(() => res.write(': hb\n\n'), heartbeatMs);
+      res.on('close', () => { off(); clearInterval(hb); });
+      return;
+    }
+    if (req.method === 'POST' && (what === 'messages' || what === 'delivery')) {
+      if (!isGas) return json(res, 403, {ok: false, error: 'forbidden'});
+      let input;
+      try { input = JSON.parse(body); } catch { return json(res, 400, {ok: false, error: 'invalid json'}); }
+      if (input?.room_id !== room) return json(res, 400, {ok: false, error: 'room mismatch'});
+      const r = what === 'messages' ? ledger.upsert(input) : ledger.setDelivery(input);
+      // Callback replies carry metadata only.
+      if (r.ok) return json(res, r.status, {ok: true, duplicate: r.duplicate, seq: r.message.seq, delivery: r.message.delivery, marker: r.message.marker});
+      return json(res, r.status, r);
+    }
+    return json(res, 405, {ok: false, error: 'method not allowed'});
+  });
+}
