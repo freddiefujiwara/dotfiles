@@ -1,0 +1,19 @@
+# ze group store, one instance per environment: ze-group@staging, ze-group@production.
+# Config: ~/.config/ze-group-<instance>/config.json (0600), secrets in a separate 0600 file.
+# Lives under prototype/ on purpose: setup.sh does not install it. Install by hand per RUNBOOK.md.
+[Unit]
+Description=ze group store (%i)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/mise/shims/node %h/.dotfiles/prototype/ze-group/service.mjs %h/.config/ze-group-%i/config.json
+Restart=always
+RestartSec=3
+# SIGTERM: stop polling, finish in-flight reads, persist watches, close.
+KillSignal=SIGTERM
+TimeoutStopSec=40
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

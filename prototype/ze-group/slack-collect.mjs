@@ -52,6 +52,8 @@ export function createCollector({ledger, slackReplies, authorOf, now = () => Dat
       do {
         const page = await slackReplies({channel: w.channel_id, ts: w.thread_ts, oldest: w.oldest, cursor});
         calls += 1;
+        // An error body or a page that says "more" without a cursor is a partial read.
+        if (!page || page.ok === false || (page.has_more && !page.next_cursor)) throw Error('partial');
         batch.push(...(page.messages ?? []));
         cursor = page.next_cursor || undefined;
       } while (cursor);
@@ -69,5 +71,8 @@ export function createCollector({ledger, slackReplies, authorOf, now = () => Dat
     return {ok: true, stopped: false, calls, applied};
   }
 
-  return {watch, markFinal, poll, active: key => { const w = watches.get(key); return Boolean(w && active(w)); }};
+  // After a verified full read, incremental polling may continue from its newest ts.
+  function advance(key, ts) { const w = watches.get(key); if (w && TS.test(ts ?? '') && (!w.oldest || Number(ts) > Number(w.oldest))) w.oldest = ts; }
+
+  return {watch, markFinal, poll, advance, active: key => { const w = watches.get(key); return Boolean(w && active(w)); }};
 }
