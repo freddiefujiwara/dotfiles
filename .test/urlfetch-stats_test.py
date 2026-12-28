@@ -191,5 +191,134 @@ class State(unittest.TestCase):
             p = pathlib.Path(d) / "alerts.json"; p.write_text("{not json")
             self.assertEqual(mod.load_state(p), {"alerts": {}})
 
+class UnexpectedShape(unittest.TestCase):
+    """A 200 that carries no counters is not a confirmed zero."""
+
+    def test_body_without_counters_counts_as_not_retrieved(self):
+        entries = [{"name": "a"}, {"name": "odd"}]
+
+        def fake(e):
+            if e["name"] == "odd":
+                return {"ok": True}
+            return {"counts": {"2026-12-22": 5}}
+
+        r = mod.aggregate(entries, fake)
+        self.assertEqual(r["missing"], ["odd"])
+        self.assertEqual(r["rows"][1]["error"], "NoCounts")
+        self.assertEqual(r["rows"][1]["counts"], {})
+        self.assertIsNone(r["rows"][0]["error"])
+
+    def test_lower_bound_and_exit_code_follow(self):
+        entries = [{"name": "a"}, {"name": "odd"}]
+
+        def fake(e):
+            if e["name"] == "odd":
+                return {"ok": True}
+            return {"counts": {"2026-12-22": 5}}
+
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "c.json"; p.write_text(json.dumps(entries))
+            out = io.StringIO()
+            rc = mod.main(config_path=p, fetch_fn=fake, out=out)
+        text = out.getvalue()
+        self.assertIn("odd: -=0 error=NoCounts", text)
+        self.assertIn("TOTAL 2026-12-22>=5", text)
+        self.assertIn("lower bound", text)
+        self.assertEqual(rc, 1)
+
+    def test_empty_counts_is_still_a_confirmed_zero(self):
+        entries = [{"name": "a"}]
+        self.assertEqual(mod.aggregate(entries, lambda e: {"counts": {}})["missing"], [])
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "c.json"; p.write_text(json.dumps(entries))
+            out = io.StringIO()
+            rc = mod.main(config_path=p, fetch_fn=lambda e: {"counts": {}}, out=out)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("lower bound", out.getvalue())
+
+    def test_unexpected_shape_elsewhere_does_not_hide_a_crossing(self):
+        entries = [{"name": "a"}, {"name": "odd"}]
+
+        def fake(e):
+            if e["name"] == "odd":
+                return {"ok": True}
+            return {"counts": {"2026-12-28": 17000}}
+
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "c.json"; p.write_text(json.dumps(entries))
+            out = io.StringIO()
+            mod.main(config_path=p, fetch_fn=fake, out=out,
+                     now=datetime(2026, 12, 28, 20, 0, tzinfo=timezone.utc),
+                     state_path=pathlib.Path(d) / "alerts.json", warn=True,
+                     alert_command="cat >/dev/null")
+        text = out.getvalue()
+        self.assertIn("ALERT 2026-12-28 85% sent", text)
+        self.assertIn("\u672a\u53d6\u5f97: odd", text)
+
+
+class LatestDay(unittest.TestCase):
+    """A non-date key in counts must not win the latest slot."""
+
+    def test_ignores_non_date_keys(self):
+        self.assertEqual(mod.latest_day({"total": 999, "2026-12-27": 5, "2026-12-28": 7}),
+                         ("2026-12-28", 7))
+
+    def test_only_non_date_keys(self):
+        self.assertEqual(mod.latest_day({"total": 999}), ("-", 0))
+
+    def test_main_prints_the_newest_date(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "c.json"; p.write_text(json.dumps([{"name": "a"}]))
+            out = io.StringIO()
+            mod.main(config_path=p, out=out,
+                     fetch_fn=lambda e: {"counts": {"2026-12-28": 7, "total": 999}})
+        self.assertIn("a: 2026-12-28=7", out.getvalue())
+
+
+class StateShapes(unittest.TestCase):
+    """alerts.json that parses as JSON but has the wrong shape."""
+
+    NOW = datetime(2026, 12, 28, 20, 0, tzinfo=timezone.utc)
+
+    def test_bare_number_for_a_day(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "alerts.json"
+            p.write_text(json.dumps({"alerts": {"2026-12-28": 50}}))
+            self.assertEqual(mod.load_state(p), {"alerts": {"2026-12-28": [50]}})
+
+    def test_unreadable_items_are_dropped_per_day(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "alerts.json"
+            p.write_text(json.dumps({"alerts": {"2026-12-28": ["fifty"], "2026-12-27": 70}}))
+            self.assertEqual(mod.load_state(p), {"alerts": {"2026-12-27": [70]}})
+
+    def test_alerts_is_not_an_object(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "alerts.json"
+            p.write_text(json.dumps({"alerts": ["fifty"]}))
+            self.assertEqual(mod.load_state(p), {"alerts": {}})
+
+    def test_warn_survives_a_day_given_as_a_number(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "alerts.json"
+            p.write_text(json.dumps({"alerts": {"2026-12-28": 50}}))
+            cfg = pathlib.Path(d) / "c.json"; cfg.write_text(json.dumps([{"name": "a"}]))
+            out = io.StringIO()
+            rc = mod.main(config_path=cfg, out=out,
+                          fetch_fn=lambda e: {"counts": {"2026-12-28": 10200}},
+                          now=self.NOW, state_path=p, warn=True,
+                          alert_command="cat >/dev/null")
+            self.assertEqual(rc, 0)
+            self.assertNotIn("ALERT", out.getvalue())
+            # nothing was sent, so the file keeps its original shape
+            self.assertEqual(json.loads(p.read_text())["alerts"]["2026-12-28"], 50)
+
+    def test_save_state_drops_unreadable_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "alerts.json"
+            mod.save_state({"alerts": {"2026-12-28": "fifty", "2026-12-27": [50, "x"]}}, p)
+            self.assertEqual(json.loads(p.read_text()), {"alerts": {"2026-12-27": [50]}})
+
+
 if __name__ == "__main__":
     unittest.main()

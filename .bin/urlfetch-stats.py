@@ -25,9 +25,9 @@ Warning: with --warn the Pacific-time daily total across every entry is
 compared with the account-wide 20,000 UrlFetch/day quota at 50 / 70 / 85 %
 (10,000 / 14,000 / 17,000). Each (Pacific date, threshold) pair warns once;
 the state lives in ~/.local/state/urlfetch-stats/alerts.json. An entry that
-fails to answer is reported as missing and the total is printed as a lower
-bound (">="), never as zero, so a partly broken collector cannot hide a real
-crossing.
+fails to answer, or answers with a body that carries no counters, is reported
+as missing and the total is printed as a lower bound (">="), never as zero,
+so a partly broken collector cannot hide a real crossing.
 """
 import argparse
 import json
@@ -39,6 +39,7 @@ import tempfile
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
+NO_COUNTS = "NoCounts"
 DAILY_LIMIT = 20000
 THRESHOLDS = ((10000, 50), (14000, 70), (17000, 85))
 STATE_KEEP_DAYS = 7
@@ -103,12 +104,46 @@ def counts_of(payload):
             if isinstance(v, (int, float)) and k not in ("ok",)}
 
 
+def has_counters(payload):
+    """Whether the response body really carries UrlFetch counters.
+
+    A 200 whose body has some other shape ({"ok": true}) says nothing about
+    the counters, so it is not "zero fetches": it counts as not retrieved.
+    {"counts": {}} does say zero and stays a confirmed zero.
+    """
+    if not isinstance(payload, dict):
+        return False
+    for key in ("counts", "days", "stats"):
+        if isinstance(payload.get(key), dict):
+            return True
+    return any(isinstance(v, (int, float)) and not isinstance(v, bool)
+               for k, v in payload.items() if k != "ok")
+
+
+def latest_day(counts):
+    """The newest key that is really a date; other keys are not days."""
+    days = []
+    for key in counts:
+        try:
+            datetime.strptime(str(key), "%Y-%m-%d")
+        except ValueError:
+            continue
+        days.append(str(key))
+    if not days:
+        return "-", 0
+    day = max(days)
+    return day, counts[day]
+
+
 def aggregate(entries, fetch_fn=fetch):
     rows, totals = [], {}
     for entry in entries:
         try:
-            counts = counts_of(fetch_fn(entry))
-            error = None
+            payload = fetch_fn(entry)
+            if has_counters(payload):
+                counts, error = counts_of(payload), None
+            else:
+                counts, error = {}, NO_COUNTS
         except Exception as exc:  # keep going; report per-GAS failure
             counts, error = {}, type(exc).__name__
         rows.append({"name": entry["name"], "counts": counts, "error": error})
@@ -126,20 +161,53 @@ def threshold_for(total):
     return None
 
 
+def _pcts(value):
+    """Threshold percentages read out of a state file, never raising.
+
+    A day entry may be a bare number or a list; anything unreadable is
+    dropped, the same way a corrupt state file is ignored.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = [value]
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    out = set()
+    for item in value:
+        if isinstance(item, bool):
+            continue
+        try:
+            out.add(int(item))
+        except (TypeError, ValueError):
+            continue
+    return sorted(out)
+
+
 def load_state(path=None):
     path = pathlib.Path(path or DEFAULT_STATE)
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         return {"alerts": {}}
-    alerts = data.get("alerts") if isinstance(data, dict) else None
-    return {"alerts": alerts if isinstance(alerts, dict) else {}}
+    raw = data.get("alerts") if isinstance(data, dict) else None
+    alerts = {}
+    if isinstance(raw, dict):
+        for day, pcts in raw.items():
+            readable = _pcts(pcts)
+            if readable:
+                alerts[str(day)] = readable
+    return {"alerts": alerts}
 
 
 def save_state(state, path=None, today=None):
     path = pathlib.Path(path or DEFAULT_STATE)
     path.parent.mkdir(parents=True, exist_ok=True)
-    keep = {str(d): sorted({int(p) for p in pcts}) for d, pcts in state.get("alerts", {}).items()}
+    raw = state.get("alerts") if isinstance(state, dict) else None
+    keep = {}
+    if isinstance(raw, dict):
+        for day, pcts in raw.items():
+            readable = _pcts(pcts)
+            if readable:
+                keep[str(day)] = readable
     if today:
         floor = (datetime.strptime(today, "%Y-%m-%d").date()
                  - timedelta(days=STATE_KEEP_DAYS)).isoformat()
@@ -206,8 +274,8 @@ def main(argv=None, config_path=None, fetch_fn=fetch, out=sys.stdout, now=None,
     entries, alert_cfg = _load_config(config_path or DEFAULT_CONFIG)
     result = aggregate(entries, fetch_fn)
     for row in result["rows"]:
-        latest = max(row["counts"].items(), default=("-", 0))
-        print(f"{row['name']}: {latest[0]}={latest[1]}"
+        newest = latest_day(row["counts"])
+        print(f"{row['name']}: {newest[0]}={newest[1]}"
               + (f" error={row['error']}" if row["error"] else ""), file=out)
     for day in sorted(result["totals"]):
         suffix = f">={result['totals'][day]} (lower bound)" if result["missing"] else f"={result['totals'][day]}"
@@ -222,7 +290,7 @@ def main(argv=None, config_path=None, fetch_fn=fetch, out=sys.stdout, now=None,
         if crossed:
             limit, pct = crossed
             state = load_state(state_path)
-            seen = {int(p) for p in state["alerts"].get(day, [])}
+            seen = set(state["alerts"].get(day, []))
             if pct not in seen:
                 text = format_alert(day, total, limit, pct, result)
                 command = alert_command or alert_cfg.get("command")
