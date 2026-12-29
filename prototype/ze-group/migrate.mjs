@@ -89,7 +89,7 @@ export function reconcile({ledger, room_id, channel_id, thread_ts, messages, aut
       if (ev.deleted_at) { ev.author = prev.author; ev.thread_ts = prev.thread_ts; }
       // Judge against the stored latest state (not the create fingerprint), so a re-run after
       // a forced edit is a plain duplicate. Identity mismatches are conflicts, never overwritten.
-      if (prev.author !== ev.author || prev.thread_ts !== ev.thread_ts) { c.conflict += 1; continue; }
+      if (prev.author !== ev.author || prev.thread_ts !== ev.thread_ts || (prev.marker && ev.marker && prev.marker !== ev.marker)) { c.conflict += 1; continue; }
       if (prev.deleted_at) { c.duplicate += 1; continue; } // sticky tombstone
       if (!ev.deleted_at && sameContent(prev, ev)) { c.duplicate += 1; continue; }
       // Slack is the truth: content differs but edited.ts is missing/not newer => edit at observation time.
