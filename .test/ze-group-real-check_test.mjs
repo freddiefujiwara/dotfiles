@@ -42,6 +42,8 @@ test('compareThread: managed root excluded; author and body mismatches reported 
   const room = 'a'.repeat(32), channel='C0D0JKCTXJS', root='1798456970.956059', reply='1798456976.265139';
   const config = {allowRooms:[room],allowChannels:[channel],authors:{BOWNER:'user'}};
   const slack = [
+    {},
+    {ts:reply,subtype:'message_deleted'},
     {ts:root,bot_id:'BOWNER',text:'/ai グループ: synthetic\n\n[/ai-group:root:' + room + ']'},
     {ts:reply,thread_ts:root,bot_id:'BOWNER',text:'【Muse】secret body\n\n[/ai-group:reply:' + room + ':message-00000001:muse:1798456975.000001]'},
   ];
