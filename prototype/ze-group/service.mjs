@@ -15,7 +15,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {openLedger, validRoom} from './ledger.mjs';
-import {createHmacVerifier, createUserAuthorizer} from './auth.mjs';
+import {createHmacVerifier, createUserAuthorizer, createViewerVerifier} from './auth.mjs';
+import {createGasNotifier, callbackUrlOk} from './gas-notify.mjs';
 import {createServer} from './server.mjs';
 import {createCollector} from './slack-collect.mjs';
 import {readWholeThread, reconcile, slackWebReplies, authorResolver, SlackReadError} from './migrate.mjs';
@@ -35,6 +36,14 @@ export function loadConfig(file) {
   if (!Array.isArray(c.allowRooms) || !c.allowRooms.length || !c.allowRooms.every(validRoom)) throw Error('config.allowRooms required');
   if (!Array.isArray(c.allowChannels) || !c.allowChannels.length || !c.allowChannels.every(x => CHANNEL.test(x))) throw Error('config.allowChannels required');
   if (typeof c.dataDir !== 'string' || typeof c.secretsFile !== 'string') throw Error('config.dataDir/secretsFile required');
+  if (c.allowOrigins !== undefined && (!Array.isArray(c.allowOrigins) || !c.allowOrigins.every(o => typeof o === 'string' && /^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(o)))) throw Error('config.allowOrigins invalid');
+  if (c.gasCallbackUrl !== undefined && c.gasCallbackUrl !== null && !callbackUrlOk(c.gasCallbackUrl)) throw Error('config.gasCallbackUrl invalid');
+  if (c.mode === 'production') {
+    // Production: agent bots must map to their author so Slack-collected agent rows never 409
+    // against the GAS-posted copy (author integration), and replies must reach GAS.
+    if (!c.authors || typeof c.authors !== 'object' || !Object.keys(c.authors).length) throw Error('config.authors required in production');
+    if (!c.gasCallbackUrl) throw Error('config.gasCallbackUrl required in production');
+  }
   if (!privateFile(c.secretsFile)) throw Error('secrets file must be private');
   const s = JSON.parse(fs.readFileSync(c.secretsFile, 'utf8'));
   return {config: c, secrets: {hmacSecret: s.hmacSecret, slackToken: s.slackToken ?? null}};
@@ -57,6 +66,9 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
   const watches = new Map(); // key -> {room_id, channel_id, thread_ts, finalAt, stopped, lastFull}
   const queues = new Map();  // key -> promise chain (poll / reconcile never overlap per thread)
   const iso = () => new Date(now()).toISOString();
+  const notifier = config.gasCallbackUrl ? createGasNotifier({url: config.gasCallbackUrl, secret: secrets.hmacSecret, fetchImpl, now, log}) : null;
+  const kick = () => { notifier?.flush().catch(e => log({event: 'error', error: e.message})); };
+  if (notifier) ledger.subscribe(e => { if (rooms.has(e.room_id)) { notifier.head(e.room_id, e.seq); kick(); } });
 
   const persist = () => writeAtomic(watchFile, JSON.stringify([...watches.values()].map(({room_id, channel_id, thread_ts, finalAt, stopped}) =>
     ({room_id, channel_id, thread_ts, finalAt, stopped}))) + '\n');
@@ -125,7 +137,11 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
   const control = {
     async watch(input) {
       const bad = validWatch(input); if (bad) return bad;
-      const key = addWatch(input); persist();
+      const key = addWatch(input);
+      // Re-watch after final/stop (new activity in the room) revives the watch.
+      const w0 = watches.get(key);
+      if (w0.stopped || w0.finalAt !== null) { w0.stopped = false; w0.finalAt = null; w0.nextFullAt = 0; collector.revive(key); }
+      persist();
       const r = await serial(key, () => fullReconcile(key, 'watch'));
       return {ok: true, status: 200, watching: !watches.get(key).stopped, reconcile: r.ok ? {ok: true, head_seq: r.head_seq} : {ok: false, error: r.error}};
     },
@@ -136,6 +152,7 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
       const w = watches.get(key);
       if (w.finalAt === null) { w.finalAt = now(); collector.markFinal(key, w.finalAt); }
       persist();
+      if (notifier) { notifier.final(w.room_id, ledger.head(w.room_id)); kick(); }
       return {ok: true, status: 200, final_at: new Date(w.finalAt).toISOString(), reconcile: r.ok ? {ok: true, head_seq: r.head_seq} : {ok: false, error: r.error}};
     },
   };
@@ -143,11 +160,12 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
   const server = createServer({
     ledger,
     verifyHmac: createHmacVerifier({secret: secrets.hmacSecret, now}),
-    authorizeUser: createUserAuthorizer(config.users ?? []),
+    authorizeUser: createUserAuthorizer(config.users ?? [], createViewerVerifier({secret: secrets.hmacSecret, now})),
+    allowOrigins: config.allowOrigins ?? [],
     allowRoom: r => rooms.has(r),
     control,
     health: () => ({ok: true, mode: config.mode, enabled: config.enabled, slack: Boolean(collector),
-      watches: [...watches.values()].filter(w => !w.stopped).length}),
+      watches: [...watches.values()].filter(w => !w.stopped).length, gas_notify_pending: notifier ? notifier.pending() : null}),
   });
 
   let timer = null;
@@ -162,7 +180,7 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
     if (!collector || !config.enabled) return;
     // Restart: verify every live watch against a full Slack read before polling resumes.
     await Promise.all([...watches.keys()].filter(k => !watches.get(k).stopped).map(k => serial(k, () => fullReconcile(k, 'restart'))));
-    timer = setTimer(() => { for (const k of watches.keys()) serial(k, () => tick(k)).catch(e => log({event: 'error', error: e.message})); }, config.pollIntervalMs);
+    timer = setTimer(() => { kick(); for (const k of watches.keys()) serial(k, () => tick(k)).catch(e => log({event: 'error', error: e.message})); }, config.pollIntervalMs);
   }
 
   async function stop() {
@@ -173,7 +191,7 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
   }
 
   const tickAll = () => Promise.all([...watches.keys()].map(k => serial(k, () => tick(k))));
-  return {start, stop, server, ledger, tickAll, control, port: () => server.address()?.port};
+  return {start, stop, server, ledger, tickAll, control, notifier, port: () => server.address()?.port};
 }
 
 export async function main(argv, {log = o => process.stdout.write(JSON.stringify({at: new Date().toISOString(), ...o}) + '\n')} = {}) {

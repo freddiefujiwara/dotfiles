@@ -45,7 +45,7 @@ test('dry-run is the default: counts and head_seq only, nothing written', async 
   assert.equal(fs.existsSync(file(d)), false, 'dry-run must not touch the ledger dir');
   const text = JSON.stringify(r);
   assert.ok(!text.includes('reply') && !text.includes('root') && !text.includes('secret'), 'report carries no bodies or URLs');
-  assert.deepEqual(Object.keys(r).sort(), ['applied', 'conflict', 'create', 'delete', 'duplicate', 'edit', 'forced_edit', 'head_seq', 'head_seq_before', 'invalid', 'mode', 'ok', 'slack_messages'].sort());
+  assert.deepEqual(Object.keys(r).sort(), ['applied', 'conflict', 'create', 'delete', 'duplicate', 'edit', 'forced_edit', 'head_seq', 'head_seq_before', 'invalid', 'kept_gas', 'mode', 'ok', 'slack_messages'].sort());
 });
 
 test('apply then re-run: applied=0 and seq unchanged (dry-run and apply)', async () => {

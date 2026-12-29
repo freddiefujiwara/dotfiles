@@ -20,13 +20,39 @@ The reference implementation is `staging/gas-call.mjs` (`auth.mjs#sign`).
 
 | call | who | body | reply (metadata only) |
 |---|---|---|---|
-| `POST /rooms/:room/watch` | GAS | `{room_id, channel_id, thread_ts}` | `{ok, watching, reconcile:{ok, head_seq} or {ok:false, error}}`. Registers the thread and runs a full read; idempotent. |
+| `POST /rooms/:room/watch` | GAS | `{room_id, channel_id, thread_ts}` | `{ok, watching, reconcile:{ok, head_seq} or {ok:false, error}}`. Registers the thread and runs a full read; idempotent. A watch after final/stop revives it (48 h start rule still applies). |
 | `POST /rooms/:room/final` | GAS | same | `{ok, final_at, reconcile}`. Runs a full read, then marks final; watching stops 15 min later after one last full read. |
-| `POST /rooms/:room/messages` | GAS | 02 v1 message | `{ok, duplicate, seq, delivery, marker}`; 409 on a fingerprint or client_message_id conflict |
+| `POST /rooms/:room/messages` | GAS | 02 v1 message | `{ok, duplicate, seq, client_message_id, delivery, marker}`; `client_message_id` is the stored id (`slack:<ch>:<ts>` if collection came first): use it for delivery. 409 on a fingerprint or client_message_id conflict |
 | `POST /rooms/:room/delivery` | GAS | `{room_id, client_message_id, delivery, marker}` | same as above; monotonic |
-| `GET /rooms/:room/messages?after_seq=N&limit=50` | browser (Bearer, per user) or GAS | – | `{messages, next_seq, has_more, head_seq}` |
-| `GET /rooms/:room/events` | browser | – | SSE `retry: 3000`, `id: <seq>`, `event: head`, `data: {"seq":N}`; no body. On reconnect, page from your last seq. |
-| `GET /healthz` | anyone | – | `{ok, mode, enabled, slack, watches}`; no room data |
+| `GET /rooms/:room/messages?after_seq=N&limit=50` | browser (Bearer: GAS viewer token or per-user token) or GAS | – | `{messages, next_seq, has_more, head_seq}` |
+| `GET /rooms/:room/events` | browser | – | SSE `retry: 3000`, `id: <seq>`, `event: head`, `data: {"seq":N}`; no body. Read with `fetch` + stream (EventSource cannot send Authorization; never put the token in the URL). On reconnect, page from your last seq. |
+| `GET /healthz` | anyone | – | `{ok, mode, enabled, slack, watches, gas_notify_pending}`; no room data |
+
+### Browser viewer token (ai-gas #71 `zeViewerToken`)
+
+`base64url(JSON {v:1, room, exp}).hex HMAC-SHA256(secret, "viewer\n" + room + "\n" + exp)`, same secret as GAS⇄ze.
+ze recomputes in constant time and accepts only `exp` in (now, now + 600 s + 60 s skew] and `room` equal to the path room.
+Read-only (GET messages/events). 401 tampered/expired/far-future, 403 other room. Per-user `users[].tokenSha256` still works.
+
+### CORS
+
+`allowOrigins` (exact `https://host[:port]`, no `*`). Preflight (`OPTIONS`) is answered 204 only for an allowed origin, GET, header `Authorization` only,
+and GET messages/events of an allowed room; everything else 403. No credentials/cookies. `Vary: Origin` always.
+
+### ze → GAS metadata callback (`gasCallbackUrl`, required in production)
+
+`POST <gasCallbackUrl>` JSON `{action:"ze_group_callback", timestamp, nonce, signature, event_json}`,
+`signature = hex HMAC-SHA256(secret, "POST\nze_group_callback\n" + timestamp + "\n" + nonce + "\n" + sha256hex(event_json))`,
+`event_json` = `{"type":"head"|"final","room_id":…,"head_seq":N}` (never a body). Sent on every ledger append (coalesced per room/type,
+newest head_seq wins) and on final. Success = 2xx and `{ok:true}`. Failure retries with back-off 2 s → 5 min, fresh nonce each try,
+and never blocks Slack collection or the ledger. Pending count is in `/healthz`.
+
+### Origin contract for reconciliation (agree with 05)
+
+Absence from a complete Slack read tombstones only rows ze collected from Slack (`client_message_id` = `slack:<ch>:<ts>`).
+GAS-origin rows (any other id, also after they merge with the Slack copy) are kept and counted as `kept_gas`.
+A real Slack deletion is still kept: an explicit Slack deletion (`message_deleted`/`tombstone`) tombstones any row, and tombstones stay sticky.
+Production config must map agent bots in `authors`, so a Slack-collected agent row never conflicts with the GAS-posted copy.
 
 Status codes: 401 unsigned or bad signature, stale timestamp, or replayed nonce; 404 room not in `allowRooms`; 400 channel not in `allowChannels`, or bad ts; 503 `enabled:false` or no Slack token.
 

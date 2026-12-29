@@ -21,9 +21,28 @@ function readBody(req) {
 
 // Optional (live service): `allowRoom(room)` isolates an instance to its rooms; `control`
 // handles HMAC-only POST /rooms/:id/watch and /final; `health()` backs GET /healthz.
-export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 25000, allowRoom = () => true, control = null, health = null}) {
+// `allowOrigins`: exact browser origins (e.g. https://freddiefujiwara.com) allowed to read
+// cross-origin. Only GET messages/events with an Authorization header; no cookies/credentials.
+export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 25000, allowRoom = () => true, control = null, health = null, allowOrigins = []}) {
+  const origins = new Set(allowOrigins);
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://ze.invalid');
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      res.setHeader('Vary', 'Origin');
+      if (origins.has(origin)) res.setHeader('Access-Control-Allow-Origin', origin);
+    }
+    if (req.method === 'OPTIONS') {
+      // CORS preflight: allowed origin + read-only route + GET + authorization header only.
+      const pm = /^\/rooms\/([^/]+)\/(messages|events)$/.exec(url.pathname);
+      const reqHeaders = String(req.headers['access-control-request-headers'] ?? '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
+      if (!origins.has(origin) || !pm || !validRoom(pm[1]) || !allowRoom(pm[1]) ||
+          req.headers['access-control-request-method'] !== 'GET' || !reqHeaders.every(h => h === 'authorization')) {
+        res.writeHead(403, {'Cache-Control': 'no-store'}); return res.end();
+      }
+      res.writeHead(204, {'Access-Control-Allow-Methods': 'GET', 'Access-Control-Allow-Headers': 'Authorization', 'Access-Control-Max-Age': '600', 'Cache-Control': 'no-store'});
+      return res.end();
+    }
     if (health && req.method === 'GET' && url.pathname === '/healthz') return json(res, 200, health());
     const m = /^\/rooms\/([^/]+)\/(messages|events|delivery|watch|final)$/.exec(url.pathname);
     if (!m || !validRoom(m[1]) || !allowRoom(m[1])) return json(res, 404, {ok: false, error: 'not found'});
@@ -64,8 +83,9 @@ export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 2
         return json(res, r.status ?? (r.ok ? 200 : 400), r);
       }
       const r = what === 'messages' ? ledger.upsert(input) : ledger.setDelivery(input);
-      // Callback replies carry metadata only.
-      if (r.ok) return json(res, r.status, {ok: true, duplicate: r.duplicate, seq: r.message.seq, delivery: r.message.delivery, marker: r.message.marker});
+      // Callback replies carry metadata only. client_message_id is the stored id: when Slack
+      // collection got there first it is `slack:<channel>:<ts>`, and GAS must use that for delivery.
+      if (r.ok) return json(res, r.status, {ok: true, duplicate: r.duplicate, seq: r.message.seq, client_message_id: r.message.client_message_id, delivery: r.message.delivery, marker: r.message.marker});
       return json(res, r.status, r);
     }
     return json(res, 405, {ok: false, error: 'method not allowed'});

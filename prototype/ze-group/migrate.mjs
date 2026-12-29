@@ -52,7 +52,7 @@ const sameContent = (a, b) => a.body === b.body && JSON.stringify(a.attachments)
 
 // Apply one complete Slack read of a thread to a ledger. Pure with respect to Slack.
 export function reconcile({ledger, room_id, channel_id, thread_ts, messages, authorOf, observedAt}) {
-  const c = {slack_messages: 0, create: 0, edit: 0, forced_edit: 0, delete: 0, duplicate: 0, conflict: 0, invalid: 0};
+  const c = {slack_messages: 0, create: 0, edit: 0, forced_edit: 0, delete: 0, duplicate: 0, conflict: 0, invalid: 0, kept_gas: 0};
   const inThread = row => row.channel_id === channel_id && (row.slack_ts === thread_ts || row.thread_ts === thread_ts);
   const known = new Map(ledger.rowsOf(room_id).filter(inThread).map(r => [r.slack_ts, r]));
   const seen = new Set();
@@ -82,9 +82,14 @@ export function reconcile({ledger, room_id, channel_id, thread_ts, messages, aut
     else if (r.message.deleted_at) c.delete += 1;
     else { c.edit += 1; if (forced) c.forced_edit += 1; }
   }
-  // Absence pass: known, live, not returned by a complete read => deleted in Slack.
+  // Absence pass: known, live, Slack-origin, not returned by a complete read => deleted in Slack.
+  // Origin contract (04/05): only rows ze collected from Slack (`slack:<channel>:<ts>`) are
+  // tombstoned by absence. GAS-origin rows (any other client_message_id) are kept and counted;
+  // a real Slack deletion of those still lands via the explicit deletion subtypes above, and
+  // tombstones already recorded stay sticky.
   for (const [ts, row] of known) {
     if (seen.has(ts) || row.deleted_at) continue;
+    if (!String(row.client_message_id).startsWith(`slack:${channel_id}:`)) { c.kept_gas += 1; continue; }
     const r = ledger.tombstone({room_id, channel_id, slack_ts: ts, deleted_at: observedAt()});
     if (r.ok && !r.duplicate) c.delete += 1;
   }
