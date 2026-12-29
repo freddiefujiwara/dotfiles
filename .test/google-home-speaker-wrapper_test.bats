@@ -33,7 +33,26 @@ mkdir -p "$(dirname "$output")"
 : > "$output"
 MOCK
 
-  chmod +x "$TEST_DIR/bin/catt" "$TEST_DIR/bin/gtts-cli"
+  cat <<'MOCK' > "$TEST_DIR/bin/edge-tts"
+#!/bin/bash
+printf '%s\n' "$*" >> "$TEST_DIR/edge_tts_calls"
+output=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --write-media)
+      shift
+      output="$1"
+      ;;
+  esac
+  shift
+done
+if [ -z "$output" ]; then
+  exit 1
+fi
+echo "edge" > "$output"
+MOCK
+
+  chmod +x "$TEST_DIR/bin/catt" "$TEST_DIR/bin/gtts-cli" "$TEST_DIR/bin/edge-tts"
   export PATH="$TEST_DIR/bin:$PATH"
   export HOME="$TEST_DIR"
 }
@@ -55,8 +74,8 @@ teardown() {
   [[ "$(sed -n '3p' "$TEST_DIR/catt_calls")" == *"cast"* ]]
   [[ "$(sed -n '4p' "$TEST_DIR/catt_calls")" == *"status"* ]]
 
-  mp3_path="$(cat "$TEST_DIR/gtts_output")"
-  [ ! -f "$mp3_path" ]
+  [ -f "$TEST_DIR/edge_tts_calls" ]
+  [ ! -f "$TEST_DIR/gtts_output" ]
 }
 
 @test "error: not enough args" {
