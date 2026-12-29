@@ -9,4 +9,5 @@ setup() {
   grep -F 'for tool in yt-dlp certbot catt gtts-cli edge-tts; do' "$ROOT/.bin/pip-auto-update"
   ! grep -F '~/.local/bin/edge-tts' "$ROOT/.bin/pip-auto-update"
   ! grep -F 'pip install --user' "$ROOT/.bin/pip-auto-update"
+  grep -F '"$HOME/.local/bin/mise" reshim' "$ROOT/.bin/pip-auto-update"
 }
