@@ -37,3 +37,18 @@ test('guard: only runs when the instance is pinned to exactly the target channel
   assert.throws(() => guard({...ok, allowRooms: [...ok.allowRooms, '0'.repeat(32)]}, 'C0D0JKCTXJS', '1798456970.956059'), /one room/);
   assert.throws(() => guard(ok, 'C0D0JKCTXJS', 'nope'), /thread_ts invalid/);
 });
+
+test('compareThread: managed root excluded; author and body mismatches reported as counts only', () => {
+  const room = 'a'.repeat(32), channel='C0D0JKCTXJS', root='1798456970.956059', reply='1798456976.265139';
+  const config = {allowRooms:[room],allowChannels:[channel],authors:{BOWNER:'user'}};
+  const slack = [
+    {ts:root,bot_id:'BOWNER',text:'/ai グループ: synthetic\n\n[/ai-group:root:' + room + ']'},
+    {ts:reply,thread_ts:root,bot_id:'BOWNER',text:'【Muse】secret body\n\n[/ai-group:reply:' + room + ':message-00000001:muse:1798456975.000001]'},
+  ];
+  const rows = [{...row(1,reply),author:'user',body:'different'}];
+  const c = compareThread(rows,slack,config);
+  assert.deepEqual([c.source_records,c.slack,c.ledger,c.author_mismatch,c.body_mismatch],[2,1,1,1,1]);
+  assert.deepEqual(c.author_counts,{user:0,muse:1,instinct:0,duet:0});
+  assert.ok(!JSON.stringify(c).includes('secret body'));
+  assert.deepEqual(c.missing,[]);
+});
