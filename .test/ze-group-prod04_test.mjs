@@ -260,3 +260,43 @@ test('loadConfig: production needs authors and gasCallbackUrl; origins must be h
   assert.throws(() => loadConfig(write({...base, allowOrigins: ['http://freddiefujiwara.com']})), /allowOrigins/);
   assert.throws(() => loadConfig(write({...base, allowOrigins: ['*']})), /allowOrigins/);
 });
+
+test('HTTP shared relay: watch, signed GAS POST+delivery, incremental agent reply and explicit deletion', async () => {
+  const clock = clockAt(T0);
+  const shared = {bot_id:'BOWNER', user:'UOWNER'};
+  const tsA = '1798426100.000001', tsB = '1798426100.000002';
+  const markerA = 'reply:' + ROOM + ':message-00000001:instinct:1798426000.000001';
+  const markerB = 'reply:' + ROOM + ':message-00000001:muse:1798426000.000002';
+  const managedRoot = {ts: THREAD, ...shared, text: '/ai グループ: synthetic\n\n[/ai-group:root:' + ROOM + ']'};
+  const a = {ts:tsA, thread_ts:THREAD, ...shared, text:'【Instinct】&lt;hello&gt;\n\n[/ai-group:' + markerA + ']'};
+  const b = {ts:tsB, thread_ts:THREAD, ...shared, text:'【Muse】world\n\n[/ai-group:' + markerB + ']'};
+  let messages = [managedRoot, a];
+  const g = await fakeGas();
+  const {svc,base,close} = await boot({clock, over:{authors:{BOWNER:'user'},gasCallbackUrl:g.url}, slackMessages:() => messages});
+  try {
+    const wb = {room_id:ROOM, channel_id:CH, thread_ts:THREAD};
+    const w = await (await gas(base,'POST',`/rooms/${ROOM}/watch`,wb,clock)).json();
+    assert.equal(w.reconcile.head_seq,1);
+    const payload = {...wb, slack_ts: tsA, client_message_id:'gas:' + markerA.slice(6), author:'instinct', body:'<hello>', attachments:[], created_at:new Date(Number(tsA)*1000).toISOString(), marker:markerA, delivery:'final'};
+    const r = await gas(base,'POST',`/rooms/${ROOM}/messages`,payload,clock);
+    assert.equal(r.status,200);
+    const j = await r.json();
+    assert.equal(j.client_message_id,`slack:${CH}:${tsA}`);
+    assert.equal('body' in j,false);
+    assert.equal((await gas(base,'POST',`/rooms/${ROOM}/delivery`,{room_id:ROOM, client_message_id:j.client_message_id, marker:markerA, delivery:'final'},clock)).status,200);
+    messages=[managedRoot,a,b];
+    clock.t += 2000;
+    await svc.tickAll();
+    const get = async () => (await (await bearer(base,`/rooms/${ROOM}/messages`,viewerToken(ROOM,Math.floor(clock.t/1000)+600))).json()).messages;
+    assert.deepEqual((await get()).map(x=>[x.author,x.body]),[['instinct','<hello>'],['muse','world']]);
+    messages=[managedRoot,a,{ts:tsB,thread_ts:THREAD,subtype:'tombstone'}];
+    clock.t += 2000;
+    await svc.tickAll();
+    const rows = await get();
+    assert.equal(rows.at(-1).author,'muse');
+    assert.ok(rows.at(-1).deleted_at);
+    await svc.notifier.flush();
+    assert.ok(g.state.calls.every(c => gasVerify(c)));
+    assert.ok(g.state.calls.every(c => !c.event_json.includes('hello')));
+  } finally { await close(); g.srv.close(); }
+});
