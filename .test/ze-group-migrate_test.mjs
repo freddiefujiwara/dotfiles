@@ -398,3 +398,14 @@ test('duplicate managed marker is a blocked dry-run and apply writes no visible 
   const collision=await run(d,{messages:[make(2)]},{authorOf,apply:true,snapshotDir:dir()});
   assert.equal(collision.ok,false); assert.equal(collision.applied,0); assert.equal(sha(file(d)),before);
 });
+
+test('reconcile refuses marker identity change on same Slack timestamp even if body and author match', async () => {
+  const d=dir(), authorOf=authorResolver({BOWNER:'user'});
+  const make=id=>reply(1,{bot_id:'BOWNER',text:'【Duet】same\n\n[/ai-group:reply:'+ROOM+':'+id+':duet:1798426000.000001]'});
+  const initial=await run(d,{messages:[make('message-00000001')]},{authorOf,apply:true,snapshotDir:dir()});
+  assert.equal(initial.create,1);
+  const before=sha(file(d));
+  const changed=await run(d,{messages:[make('message-00000002')]},{authorOf,apply:true,snapshotDir:dir()});
+  assert.deepEqual([changed.ok,changed.conflict,changed.duplicate,changed.applied],[false,1,0,0]);
+  assert.equal(sha(file(d)),before);
+});
