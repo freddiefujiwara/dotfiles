@@ -2,9 +2,40 @@
 // one collector per watched thread, incremental by `oldest`, stops watching
 // 15 min after final or 48 h after the thread started.
 const TS = /^\d{10}\.\d{6}$/;
+const decode = text => text.replace(/&(amp|lt|gt);/g, (_, code) => ({amp: '&', lt: '<', gt: '>'})[code]);
+const GROUP_MARKER = /^\[\/ai-group:(?:root|msg|route|reply):[A-Za-z0-9:_.-]+\]$/;
 const tsMs = ts => Math.round(Number(ts) * 1000);
 export const STOP_AFTER_FINAL_MS = 15 * 60 * 1000;
 export const STOP_AFTER_START_MS = 48 * 60 * 60 * 1000;
+
+// GAS posts through one shared Slack sender. Only explicitly mapped user
+// identities can carry its managed markers. The last marker, not an arbitrary
+// leading label, determines the author. Match the room and recipient exactly.
+export function managedSlackMessage(message, room_id) {
+  const text = String(message.text ?? '');
+  const match = /\n\n\[\/ai-group:(root|msg|reply):([a-f0-9]{32})(?::([A-Za-z0-9_-]{12,80}))?(?::(muse|instinct|duet):(\d{10}\.\d{6}))?\]$/.exec(text);
+  if (!match || match[2] !== room_id || match.index + match[0].length !== text.length) return null;
+  const [, kind, room, id, recipient, ts] = match;
+  if (kind === 'root') return !id && !recipient && (!message.thread_ts || message.thread_ts === message.ts) && text.startsWith('/ai グループ: ') ? {skip: true} : null;
+  if (!id) return null;
+  const body = decode(text.slice(0, match.index));
+  if (kind === 'msg') return !recipient ? {author: 'user', body, marker: `msg:${room}:${id}`} : null;
+  const prefix = /^【(Muse|Instinct|Duet)】/i.exec(body);
+  if (!recipient || !prefix || prefix[1].toLowerCase() !== recipient) return null;
+  // Keep the visible Slack text, including any genuine or generated notice.
+  return {author: recipient, body: body.slice(prefix[0].length), marker: `reply:${room}:${id}:${recipient}:${ts}`};
+}
+
+// A directly posted owner reply has the same decoded body as GAS adoption.
+// GAS stores no Slack file refs for adoption; keep ze's refs and use the
+// deterministic adoption marker for safe reconciliation with that GAS row.
+export function directOwnerSlackMessage(message, room_id) {
+  const raw = String(message.text ?? '');
+  if (!TS.test(message.thread_ts ?? '') || !TS.test(message.ts ?? '') || message.ts <= message.thread_ts ||
+      (message.subtype && message.subtype !== 'file_share') ||
+      GROUP_MARKER.test(raw.split('\n').pop()) || /^【(?:Muse|Instinct|Duet)(?:・受付)?】/.test(raw)) return null;
+  return {author:'user', body:decode(raw), marker:`msg:${room_id}:slack-${message.ts.replace('.', '')}`};
+}
 
 // Map one Slack message to the ledger shape. `authorOf` decides user/muse/instinct/duet
 // from bot/user ids; unknown senders are recorded as 'user'.
@@ -14,13 +45,16 @@ export function fromSlack({room_id, channel_id, message, authorOf, observedAt = 
   if (!message || !TS.test(message.ts ?? '')) return null;
   const deleted = message.subtype === 'message_deleted' || message.subtype === 'tombstone';
   const edited = message.edited?.ts && TS.test(message.edited.ts) ? new Date(tsMs(message.edited.ts)).toISOString() : null;
+  const managed = authorOf.managed?.(message, room_id) ?? authorOf.direct?.(message, room_id);
+  if (managed?.skip) return null;
   return {
     room_id, channel_id,
     slack_ts: message.ts,
     thread_ts: message.thread_ts && message.thread_ts !== message.ts ? message.thread_ts : null,
     client_message_id: `slack:${channel_id}:${message.ts}`,
-    author: authorOf(message),
-    body: deleted ? '' : String(message.text ?? ''),
+    author: managed?.author ?? authorOf(message),
+    body: deleted ? '' : (managed?.body ?? String(message.text ?? '')),
+    ...(managed?.marker ? {marker: managed.marker} : {}),
     attachments: (message.files ?? []).map(f => ({id: f.id, name: f.name, mimetype: f.mimetype})),
     created_at: new Date(tsMs(message.ts)).toISOString(),
     edited_at: edited,
@@ -64,10 +98,12 @@ export function createCollector({ledger, slackReplies, authorOf, now = () => Dat
     }
     for (const msg of batch.sort((a, b) => Number(a.ts) - Number(b.ts))) {
       const ev = fromSlack({room_id: w.room_id, channel_id: w.channel_id, message: msg, authorOf});
+      if (TS.test(msg.ts ?? '') && (!newest || Number(msg.ts) > Number(newest))) newest = msg.ts;
       if (!ev) continue;
+      const prev = ev.deleted_at && ledger.rowsOf(w.room_id).find(row => row.channel_id === w.channel_id && row.slack_ts === msg.ts);
+      if (prev) { ev.author = prev.author; ev.thread_ts = prev.thread_ts; }
       const r = ledger.upsert(ev);
       if (r.ok && !r.duplicate) applied += 1;
-      if (!newest || Number(msg.ts) > Number(newest)) newest = msg.ts;
     }
     w.oldest = newest;
     return {ok: true, stopped: false, calls, applied};

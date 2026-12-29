@@ -14,8 +14,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
-import {openLedger, validRoom} from './ledger.mjs';
-import {fromSlack} from './slack-collect.mjs';
+import {openLedger, validRoom, representationPair} from './ledger.mjs';
+import {fromSlack, managedSlackMessage, directOwnerSlackMessage} from './slack-collect.mjs';
 
 const TS = /^\d{10}\.\d{6}$/;
 const CHANNEL = /^[CDG][A-Z0-9]{8,12}$/;
@@ -54,25 +54,49 @@ const sameContent = (a, b) => a.body === b.body && JSON.stringify(a.attachments)
 export function reconcile({ledger, room_id, channel_id, thread_ts, messages, authorOf, observedAt}) {
   const c = {slack_messages: 0, create: 0, edit: 0, forced_edit: 0, delete: 0, duplicate: 0, conflict: 0, invalid: 0, kept_gas: 0};
   const inThread = row => row.channel_id === channel_id && (row.slack_ts === thread_ts || row.thread_ts === thread_ts);
-  const known = new Map(ledger.rowsOf(room_id).filter(inThread).map(r => [r.slack_ts, r]));
+  const allKnown = ledger.rowsOf(room_id);
+  const known = new Map(allKnown.filter(inThread).map(r => [r.slack_ts, r]));
   const seen = new Set();
   const sorted = [...messages].filter(m => TS.test(m?.ts ?? '')).sort((a, b) => Number(a.ts) - Number(b.ts) || (a.ts < b.ts ? -1 : 1));
   c.invalid += messages.length - sorted.length;
+  // A malformed timestamp means this is not a trustworthy full read. Do
+  // nothing (especially no absence tombstones), even for otherwise valid rows.
+  if (c.invalid) { c.slack_messages = new Set(sorted.map(m=>m.ts)).size; return c; }
+  // A repeated logical marker at another Slack ts makes a complete read
+  // ambiguous. Check before writes/deletes, including historical ledger rows.
+  const markerKeys = new Map();
+  const events = new Map();
+  const checkMarker = row => {
+    if (!row?.marker) return;
+    const key = row.channel_id + ':' + row.slack_ts;
+    const seenKey = markerKeys.get(row.marker);
+    if (seenKey && seenKey !== key) c.conflict += 1;
+    else markerKeys.set(row.marker,key);
+  };
+  for (const row of allKnown) checkMarker(row);
+  for (const msg of sorted) {
+    const ev = fromSlack({room_id, channel_id, message:msg, authorOf, observedAt});
+    events.set(msg,ev);
+    checkMarker(ev);
+  }
+  if (c.conflict) { c.slack_messages = new Set(sorted.map(m=>m.ts)).size; return c; }
   for (const msg of sorted) {
     if (seen.has(msg.ts)) { c.duplicate += 1; continue; } // same ts twice in one read
     seen.add(msg.ts);
     c.slack_messages += 1;
-    const ev = fromSlack({room_id, channel_id, message: msg, authorOf, observedAt});
+    const ev = events.get(msg);
     const prev = known.get(msg.ts);
+    if (!ev) continue; // managed root is a routing record, not a visible message
     let forced = false;
     if (prev) {
+      if (ev.deleted_at) { ev.author = prev.author; ev.thread_ts = prev.thread_ts; }
       // Judge against the stored latest state (not the create fingerprint), so a re-run after
       // a forced edit is a plain duplicate. Identity mismatches are conflicts, never overwritten.
-      if (prev.author !== ev.author || prev.thread_ts !== ev.thread_ts) { c.conflict += 1; continue; }
+      if (prev.author !== ev.author || prev.thread_ts !== ev.thread_ts || (prev.marker && ev.marker && prev.marker !== ev.marker)) { c.conflict += 1; continue; }
       if (prev.deleted_at) { c.duplicate += 1; continue; } // sticky tombstone
       if (!ev.deleted_at && sameContent(prev, ev)) { c.duplicate += 1; continue; }
       // Slack is the truth: content differs but edited.ts is missing/not newer => edit at observation time.
-      if (!ev.deleted_at && !(ev.edited_at && (!prev.edited_at || ev.edited_at > prev.edited_at))) { ev.edited_at = observedAt(); forced = true; }
+      if (!ev.deleted_at && !representationPair(prev,ev) && !(ev.edited_at && (!prev.edited_at || ev.edited_at > prev.edited_at))) { ev.edited_at = observedAt(); forced = true; }
     }
     const r = ledger.upsert(ev);
     if (r.status === 400) c.invalid += 1;
@@ -82,6 +106,9 @@ export function reconcile({ledger, room_id, channel_id, thread_ts, messages, aut
     else if (r.message.deleted_at) c.delete += 1;
     else { c.edit += 1; if (forced) c.forced_edit += 1; }
   }
+  // A read containing any invalid row or conflict is not a trustworthy
+  // absence witness. Preserve live rows until a clean, complete read.
+  if (c.conflict || c.invalid) return c;
   // Absence pass: known, live, Slack-origin, not returned by a complete read => deleted in Slack.
   // Origin contract (04/05): only rows ze collected from Slack (`slack:<channel>:<ts>`) are
   // tombstoned by absence. GAS-origin rows (any other client_message_id) are kept and counted;
@@ -162,7 +189,7 @@ export async function migrate({dir, room_id, channel_id, thread_ts, slackReplies
     const before = ledger.head(room_id);
     const counts = reconcile({ledger, room_id, channel_id, thread_ts, messages, authorOf, observedAt: now});
     const head = ledger.head(room_id);
-    return {ok: true, mode: apply ? 'apply' : 'dry-run', ...counts, applied: head - before, head_seq_before: before, head_seq: head,
+    return {ok: counts.conflict === 0 && counts.invalid === 0, mode: apply ? 'apply' : 'dry-run', ...counts, applied: head - before, head_seq_before: before, head_seq: head,
       ...(snap ? {snapshot: path.basename(snap.manifest), snapshot_sha256: snap.sha256} : {})};
   } finally {
     if (tmp) fs.rmSync(tmp, {recursive: true, force: true});
@@ -196,7 +223,13 @@ export function slackWebReplies(token, fetchImpl = fetch, base = 'https://slack.
 
 // authors file: {"<slack user/bot id>": "muse" | "instinct" | "duet" | "user"}; others => user.
 export function authorResolver(map = {}) {
-  return m => map[m.bot_id] ?? map[m.user] ?? 'user';
+  const mapped = m => map[m.bot_id] ?? map[m.user];
+  const resolve = m => mapped(m) ?? 'user';
+  // A managed marker can only originate from an explicitly configured shared
+  // bot. The owner user mapping is only for direct human messages, not relays.
+  resolve.managed = (m, room) => m.bot_id && map[m.bot_id] === 'user' ? managedSlackMessage(m, room) : null;
+  resolve.direct = (m, room) => map[m.user] === 'user' && (!m.bot_id || map[m.bot_id] === 'user') ? directOwnerSlackMessage(m, room) : null;
+  return resolve;
 }
 
 export async function main(argv, {env = process.env, out = s => process.stdout.write(s + '\n'), fetchImpl = fetch} = {}) {

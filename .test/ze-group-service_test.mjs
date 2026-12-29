@@ -259,3 +259,46 @@ test('no Slack token: service still serves reads, watch is 503', async () => {
     assert.equal((await (await fetch(base + '/healthz')).json()).slack, false);
   } finally { await svc.stop(); }
 });
+
+test('full reconciliation conflicts/invalid rows fail watch, final and stop without cursor advance', async () => {
+  const slack=await fakeSlack(), clock=clockAt(1798426300000), logs=[];
+  const marker='[/ai-group:reply:'+ROOM+':message-00000001:duet:1798426000.000001]';
+  const root=smsg(THREAD,'/ai グループ: synthetic\n\n[/ai-group:root:'+ROOM+']',{bot_id:'BOWNER'});
+  const a=smsg('1798426100.000100','【Duet】synthetic message\n\n'+marker,{bot_id:'BOWNER'});
+  const b=smsg('1798426200.000100','【Duet】synthetic message\n\n'+marker,{bot_id:'BOWNER'});
+  slack.state.messages=[root,a,b];
+  const {svc,base,dataDir}=await boot({slack,clock,over:{authors:{BOWNER:'user'}},log:o=>logs.push(o)});
+  const state=()=>JSON.parse(fs.readFileSync(path.join(dataDir,'watches.json'),'utf8'))[0];
+  const call=what=>gas(base,'POST',`/rooms/${ROOM}/${what}`,watchBody,clock);
+  try {
+    assert.equal((await call('watch')).status,409);
+    assert.equal(svc.ledger.head(ROOM),0);
+    const n=slack.state.calls;
+    clock.t+=500; await svc.tickAll();
+    assert.equal(slack.state.calls,n,'no poll during failed full-read backoff');
+    slack.state.messages=[root,a]; clock.t+=500; await svc.tickAll();
+    assert.equal(slack.state.oldestSeen.at(-1),null,'retry is a full read');
+    assert.equal(svc.ledger.head(ROOM),1);
+    slack.state.messages=[root,a,{ts:'invalid'}];
+    assert.equal((await call('final')).status,409);
+    assert.equal(state().finalAt,null,'invalid read cannot finalize');
+    slack.state.fail='error';
+    assert.equal((await call('watch')).status,503);
+    assert.equal((await call('final')).status,503);
+    assert.equal(state().finalAt,null,'unavailable Slack cannot finalize');
+    slack.state.fail=null; slack.state.messages=[root,a];
+    assert.equal((await call('final')).status,200);
+    assert.ok(state().finalAt);
+    slack.state.messages=[root,a,b];
+    clock.t+=STOP_AFTER_FINAL_MS+1; await svc.tickAll();
+    assert.equal(state().stopped,false,'conflict cannot stop');
+    assert.equal(svc.ledger.head(ROOM),1);
+    slack.state.messages=[root,a];
+    clock.t+=1000; await svc.tickAll();
+    assert.equal(state().stopped,true,'stops only after a good full read');
+    assert.ok(logs.some(l=>l.event==='reconcile'&&l.why==='watch'&&!l.ok&&l.conflict===1));
+    assert.ok(logs.some(l=>l.event==='reconcile'&&l.why==='final'&&!l.ok&&l.invalid===1));
+    assert.ok(logs.some(l=>l.event==='reconcile'&&l.why==='stop'&&!l.ok&&l.conflict===1));
+    assert.ok(!JSON.stringify(logs).includes('synthetic message'));
+  } finally {await svc.stop(); slack.srv.close();}
+});

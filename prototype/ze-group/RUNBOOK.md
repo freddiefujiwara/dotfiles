@@ -53,8 +53,25 @@ Absence from a complete Slack read tombstones only rows ze collected from Slack 
 GAS-origin rows (any other id, also after they merge with the Slack copy) are kept and counted as `kept_gas`.
 A real Slack deletion is still kept: an explicit Slack deletion (`message_deleted`/`tombstone`) tombstones any row, and tombstones stay sticky.
 Production config must map agent bots in `authors`, so a Slack-collected agent row never conflicts with the GAS-posted copy.
+When GAS uses one shared sender for both human and relayed messages, explicitly map that bot/user ID to `user`.
+Only an explicitly mapped shared bot's exact trailing room-local `[/ai-group:msg:…]` or
+`[/ai-group:reply:…]` marker is recognized; reply recipient must match the leading agent label.
+The managed root is metadata and is not displayed. Managed bodies decode Slack entities once and
+remove the trailing marker and relay label, matching the GAS POST fingerprint.
+Map the GAS owner user ID to `user` too for direct human Slack posts. Owner direct replies
+with no managed marker/agent prefix use the same entity-decoded text as GAS adoption; ze
+retains Slack file references even though GAS adoption has none. Only the deterministic
+direct-adoption marker for the exact Slack timestamp allows that representation difference.
+Keep all visible reply text, including the non-forwarded-file notice: the exact same reply marker,
+recipient and body with one such suffix is compatible only across a Slack/GAS pair. Never remove
+the suffix unconditionally. The GAS client ID maximum is 144 characters (80-character request ID).
+Without a valid marker from the shared bot, a prefix alone does not assign an agent author.
+A duplicated marker at a different Slack timestamp aborts reconciliation before any writes/deletes;
+dry-run reports conflicts and exits nonzero. Ambiguous historical marker lookup returns no result.
+For first backfill, compare visible row counts (exclude the managed root), author counts, and zero conflicts before enabling.
+If any old ledger used the previous author/body rules, do not reuse it: keep it intact and backfill a fresh private ledger after approval.
 
-Status codes: 401 unsigned or bad signature, stale timestamp, or replayed nonce; 404 room not in `allowRooms`; 400 channel not in `allowChannels`, or bad ts; 503 `enabled:false` or no Slack token.
+Status codes: 409 full reconciliation has conflicts or invalid rows (watch/final fail and stop is not committed; retry uses a full read), 401 unsigned or bad signature, stale timestamp, or replayed nonce; 404 room not in `allowRooms`; 400 channel not in `allowChannels`, or bad ts; 503 `enabled:false`, no Slack token, or incomplete/unavailable Slack read.
 
 ## Collection schedule
 

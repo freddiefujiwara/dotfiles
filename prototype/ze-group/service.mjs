@@ -93,6 +93,13 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
     const before = ledger.head(w.room_id);
     const c = reconcile({ledger, room_id: w.room_id, channel_id: w.channel_id, thread_ts: w.thread_ts, messages, authorOf, observedAt: iso});
     const head = ledger.head(w.room_id);
+    if (c.conflict || c.invalid) {
+      const error = 'reconciliation conflict or invalid row';
+      w.lastFull = {ok:false,at:iso(),why,error};
+      w.nextFullAt = now() + config.pollIntervalMs;
+      log({event:'reconcile',why,room:w.room_id,ok:false,error,...c,applied:head-before,head_seq:head});
+      return {ok:false,status:409,error,...c,applied:head-before,head_seq:head};
+    }
     w.lastFull = {ok: true, at: iso(), why};
     const newest = messages.reduce((a, m) => (TS.test(m?.ts ?? '') && (!a || Number(m.ts) > Number(a)) ? m.ts : a), null);
     if (newest) collector.advance(key, newest);
@@ -146,17 +153,19 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
       if (w0.stopped || w0.finalAt !== null) { w0.stopped = false; w0.finalAt = null; w0.nextFullAt = 0; collector.revive(key); }
       persist();
       const r = await serial(key, () => fullReconcile(key, 'watch'));
-      return {ok: true, status: 200, watching: !watches.get(key).stopped, reconcile: r.ok ? {ok: true, head_seq: r.head_seq} : {ok: false, error: r.error}};
+      if (!r.ok) return {ok:false,status:r.status ?? 503,error:r.error,reconcile:{ok:false,error:r.error}};
+      return {ok: true, status: 200, watching: !watches.get(key).stopped, reconcile: {ok:true,head_seq:r.head_seq}};
     },
     async final(input) {
       const bad = validWatch(input); if (bad) return bad;
       const key = addWatch(input);
       const r = await serial(key, () => fullReconcile(key, 'final'));
+      if (!r.ok) return {ok:false,status:r.status ?? 503,error:r.error,reconcile:{ok:false,error:r.error}};
       const w = watches.get(key);
       if (w.finalAt === null) { w.finalAt = now(); collector.markFinal(key, w.finalAt); }
       persist();
       if (notifier && !recovering.has(w.room_id)) { notifier.final(w.room_id, ledger.head(w.room_id)); kick(); }
-      return {ok: true, status: 200, final_at: new Date(w.finalAt).toISOString(), reconcile: r.ok ? {ok: true, head_seq: r.head_seq} : {ok: false, error: r.error}};
+      return {ok: true, status: 200, final_at: new Date(w.finalAt).toISOString(), reconcile: {ok:true,head_seq:r.head_seq}};
     },
   };
 
