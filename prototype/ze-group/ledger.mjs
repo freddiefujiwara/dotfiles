@@ -15,7 +15,7 @@ const TS = /^\d{10}\.\d{6}$/;
 const ROOM = /^[a-f0-9]{32}$/;
 const CHANNEL = /^[CDG][A-Z0-9]{8,12}$/;
 const CLIENT_ID = /^[A-Za-z0-9._:-]{8,128}$/;
-const MARKER = /^[A-Za-z0-9:_-]{1,200}$/;
+const MARKER = /^[A-Za-z0-9:._-]{1,200}$/;
 const MAX_BODY = 40000;
 const MAX_ATTACH = 20;
 
