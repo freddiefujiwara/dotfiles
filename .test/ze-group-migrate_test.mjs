@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {openLedger} from '../prototype/ze-group/ledger.mjs';
+import {fromSlack, managedSlackMessage, createCollector} from '../prototype/ze-group/slack-collect.mjs';
 import {migrate, rollback, snapshot, readWholeThread, reconcile, main, authorResolver, slackWebReplies} from '../prototype/ze-group/migrate.mjs';
 
 const ROOM = 'f4866e1072011faacfadb7f17061e768';
@@ -250,11 +251,11 @@ test('shared GAS sender: 83 Slack records -> 82 visible rows, exact body/author/
   const ledger = openLedger(d), rows = ledger.rowsOf(ROOM);
   assert.equal(rows.filter(r => r.author === 'user').length, 20);
   assert.equal(rows[0].body, '【Instinct】literal & <x> &lt;');
-  assert.equal(rows[20].body, 'response & <x>');
+  assert.equal(rows[20].body, 'response & <x>\n\n（応答の添付はこのグループに転載していません。）');
   assert.deepEqual(rows.slice(20).map(r => r.author), agents.map((_, i) => labels[i % 3].toLowerCase()));
   // Actual signed GAS POST shape must deduplicate the Slack-first row, including decimal timestamp in marker.
   for (const r of rows) {
-    const result = ledger.upsert({...r, client_message_id: 'gas:' + r.marker.slice(r.marker.indexOf(':') + 1)});
+    const result = ledger.upsert({...r, ...(r === rows[20] ? {body:'response & <x>'} : {}), client_message_id: 'gas:' + r.marker.slice(r.marker.indexOf(':') + 1)});
     assert.equal(result.status, 200);
     assert.equal(result.duplicate, true);
     assert.equal(result.message.client_message_id, r.client_message_id);
@@ -305,4 +306,92 @@ test('managed GAS-first row reconciles without edit and explicit agent deletion 
   assert.equal(ledger.rowsOf(ROOM)[0].author, 'duet');
   assert.ok(ledger.rowsOf(ROOM)[0].deleted_at);
   assert.equal(reconcile({...args, messages:[agent]}).duplicate, 1);
+});
+
+test('new parser branches: empty text, exact root and exact trailing marker', () => {
+  const rootMarker = '\n\n[/ai-group:root:' + ROOM + ']';
+  const text = '/ai グループ: title' + rootMarker;
+  assert.equal(managedSlackMessage({}, ROOM), null);
+  assert.deepEqual(managedSlackMessage({text, ts:THREAD, thread_ts:THREAD}, ROOM), {skip:true});
+  assert.equal(managedSlackMessage({text, ts:reply(1).ts, thread_ts:THREAD}, ROOM), null);
+  assert.equal(managedSlackMessage({text:'other'+rootMarker, ts:THREAD}, ROOM), null);
+  assert.equal(managedSlackMessage({text:text+'\n', ts:THREAD}, ROOM), null);
+  assert.equal(managedSlackMessage({text:text+' extra', ts:THREAD}, ROOM), null);
+  const authorOf = authorResolver({U1:'user'});
+  assert.equal(fromSlack({room_id:ROOM,channel_id:CH,message:root,authorOf}).body,'root');
+  assert.equal(fromSlack({room_id:ROOM,channel_id:CH,message:{...root,text:undefined},authorOf}).body,'');
+  assert.equal(fromSlack({room_id:ROOM,channel_id:CH,message:{...root,ts:undefined},authorOf}),null);
+});
+
+test('incremental cursor ignores malformed records, advances across managed root, preserves unknown deletion', async () => {
+  const ledger = openLedger(dir()), authorOf = authorResolver({U1:'user',BOWNER:'user'});
+  const calls = [];
+  const messages = [
+    {user:'U1'},
+    {...root,bot_id:'BOWNER',text:'/ai グループ: title\n\n[/ai-group:root:' + ROOM + ']'},
+    reply(1,{subtype:'tombstone',text:undefined}),
+  ];
+  const c = createCollector({ledger, authorOf, now:()=>Number(THREAD)*1000+1000, slackReplies: async ({oldest}) => {
+    calls.push(oldest); return {ok:true,messages: calls.length===1 ? messages : []};
+  }});
+  const key = c.watch({room_id:ROOM,channel_id:CH,thread_ts:THREAD});
+  assert.equal((await c.poll(key)).applied,1);
+  assert.ok(ledger.rowsOf(ROOM)[0].deleted_at);
+  assert.equal((await c.poll(key)).applied,0);
+  assert.deepEqual(calls,[null,reply(1).ts]);
+});
+
+test('owner direct Slack adoption: escaped text, attachment references, both write orders, other sender untouched', () => {
+  const owner = {user:'UOWNER'}, authorOf = authorResolver({UOWNER:'user',BOWNER:'user',BAGENT:'muse'});
+  const fileRef = {id:'F0123456789',name:'a.png',mimetype:'image/png'};
+  const a = reply(1,{...owner,text:'@Muse &lt;x&gt; &amp;lt;'});
+  const b = reply(2,{...owner,subtype:'file_share',text:'@Muse &lt;y&gt;',files:[fileRef]});
+  const gasRow = (m, text) => ({room_id:ROOM,channel_id:CH,thread_ts:THREAD,slack_ts:m.ts,author:'user',body:text,attachments:[],created_at:new Date(Number(m.ts)*1000).toISOString(),
+    client_message_id:'gas:'+ROOM+':slack-'+m.ts.replace('.',''),marker:'msg:'+ROOM+':slack-'+m.ts.replace('.','')});
+  const args = {room_id:ROOM,channel_id:CH,thread_ts:THREAD,authorOf,observedAt:now};
+  const l1 = openLedger(dir());
+  assert.equal(reconcile({...args,ledger:l1,messages:[a,b]}).create,2);
+  assert.equal(l1.upsert(gasRow(a,'@Muse <x> &lt;')).duplicate,true);
+  assert.equal(l1.upsert(gasRow(b,'@Muse <y>')).duplicate,true);
+  assert.deepEqual(l1.rowsOf(ROOM)[1].attachments,[fileRef]);
+  assert.equal(l1.upsert({...gasRow(b,'@Muse other')}).status,409);
+  assert.equal(l1.upsert({...gasRow(b,'@Muse <y>'),attachments:[{...fileRef,id:'F0123456799'}]}).status,409);
+  const l2 = openLedger(dir());
+  assert.equal(l2.upsert(gasRow(a,'@Muse <x> &lt;')).status,201);
+  assert.equal(l2.upsert(gasRow(b,'@Muse <y>')).status,201);
+  const c = reconcile({...args,ledger:l2,messages:[a,b]});
+  assert.deepEqual([c.duplicate,c.forced_edit,c.conflict],[1,0,0]);
+  assert.deepEqual(l2.rowsOf(ROOM).find(r=>r.slack_ts===b.ts).attachments,[fileRef]);
+  assert.equal(l2.upsert(gasRow(b,'@Muse <y>')).duplicate,true);
+  const parse = message => fromSlack({room_id:ROOM,channel_id:CH,message,authorOf});
+  const fakeMarker = '\n\n[/ai-group:reply:'+ROOM+':message-00000001:muse:1798426000.000001]';
+  for (const m of [
+    reply(3,{user:'UOTHER',text:'@Muse &lt;x&gt;',files:[fileRef]}),
+    reply(4,{...owner,bot_id:'BUNKNOWN',text:'【Muse】&lt;x&gt;'+fakeMarker,files:[fileRef]}),
+    reply(5,{...owner,text:'【Muse】&lt;x&gt;'+fakeMarker,files:[fileRef]}),
+    reply(6,{...owner,text:'【Muse・受付】&lt;x&gt;',files:[fileRef]}),
+    reply(7,{...owner,subtype:'message_changed',text:'@Muse &lt;x&gt;',files:[fileRef]}),
+    {...root,...owner,text:'@Muse &lt;x&gt;',files:[fileRef]},
+  ]) {
+    const r=parse(m); assert.equal(r.body,m.text); assert.equal(r.marker,undefined); assert.deepEqual(r.attachments,[fileRef]); assert.equal(r.author,'user');
+  }
+  const normal = parse(reply(8,{...owner,bot_id:'BOWNER',text:'@Muse &lt;x&gt;'}));
+  assert.equal(normal.body,'@Muse <x>');
+});
+
+test('duplicate managed marker is a blocked dry-run and apply writes no visible row', async () => {
+  const d=dir(), authorOf=authorResolver({BOWNER:'user'});
+  const marker='[/ai-group:reply:'+ROOM+':message-00000001:duet:1798426000.000001]';
+  const make = n => reply(n,{bot_id:'BOWNER',text:'【Duet】same\n\n'+marker});
+  const state={messages:[make(1),make(2)]};
+  const dry=await run(d,state,{authorOf});
+  assert.deepEqual([dry.ok,dry.conflict,dry.applied,dry.head_seq],[false,1,0,0]);
+  const applied=await run(d,state,{authorOf,apply:true,snapshotDir:dir()});
+  assert.deepEqual([applied.ok,applied.conflict,applied.applied],[false,1,0]);
+  assert.equal(fs.existsSync(file(d)),false);
+  const single=await run(d,{messages:[make(1)]},{authorOf,apply:true,snapshotDir:dir()});
+  assert.equal(single.create,1);
+  const before=sha(file(d));
+  const collision=await run(d,{messages:[make(2)]},{authorOf,apply:true,snapshotDir:dir()});
+  assert.equal(collision.ok,false); assert.equal(collision.applied,0); assert.equal(sha(file(d)),before);
 });
