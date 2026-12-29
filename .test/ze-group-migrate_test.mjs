@@ -230,3 +230,79 @@ test('CLI: dry-run via Slack Web API (paged), 429, rollback, missing token; toke
   assert.equal(authorResolver()({user: 'U9'}), 'user');
   assert.equal(typeof slackWebReplies('t'), 'function');
 });
+
+test('shared GAS sender: 83 Slack records -> 82 visible rows, exact body/author/marker and idempotent apply', async () => {
+  const d = dir(), snaps = dir();
+  const owner = {bot_id: 'BOWNER', user: 'UOWNER'};
+  const authorOf = authorResolver({BOWNER: 'user'});
+  const marker = (kind, ...parts) => '\n\n[/ai-group:' + [kind, ROOM, ...parts].join(':') + ']';
+  const id = 'message-00000001';
+  const managedRoot = {...root, ...owner, text: '/ai グループ: synthetic' + marker('root')};
+  const users = Array.from({length: 20}, (_, i) => reply(i + 1, {...owner, text: '【Instinct】literal &amp; &lt;x&gt; &amp;lt;' + marker('msg', id + i)}));
+  const labels = ['Muse', 'Instinct', 'Duet'];
+  const agents = Array.from({length: 62}, (_, i) => {
+    const label = labels[i % labels.length], ts = '1798426000.' + String(i).padStart(6, '0');
+    return reply(i + 21, {...owner, text: '【' + label + '】response &amp; &lt;x&gt;' + (i === 0 ? '\n\n（応答の添付はこのグループに転載していません。）' : '') + marker('reply', id, label.toLowerCase(), ts)});
+  });
+  const state = {messages: [managedRoot, ...users, ...agents]};
+  const first = await run(d, state, {authorOf, apply: true, snapshotDir: snaps});
+  assert.deepEqual([first.slack_messages, first.create, first.conflict, first.invalid], [83, 82, 0, 0]);
+  const ledger = openLedger(d), rows = ledger.rowsOf(ROOM);
+  assert.equal(rows.filter(r => r.author === 'user').length, 20);
+  assert.equal(rows[0].body, '【Instinct】literal & <x> &lt;');
+  assert.equal(rows[20].body, 'response & <x>');
+  assert.deepEqual(rows.slice(20).map(r => r.author), agents.map((_, i) => labels[i % 3].toLowerCase()));
+  // Actual signed GAS POST shape must deduplicate the Slack-first row, including decimal timestamp in marker.
+  for (const r of rows) {
+    const result = ledger.upsert({...r, client_message_id: 'gas:' + r.marker.slice(r.marker.indexOf(':') + 1)});
+    assert.equal(result.status, 200);
+    assert.equal(result.duplicate, true);
+    assert.equal(result.message.client_message_id, r.client_message_id);
+    assert.equal(ledger.setDelivery({room_id: ROOM, client_message_id: result.message.client_message_id, delivery: 'final', marker: r.marker}).ok, true);
+  }
+  const again = await run(d, state, {authorOf});
+  assert.deepEqual([again.applied, again.conflict, again.invalid, again.duplicate], [0, 0, 0, 82]);
+});
+
+test('managed marker boundaries: no prefix spoofing, mismatch, foreign room or unknown sender', async () => {
+  const d = dir(), authorOf = authorResolver({BOWNER: 'user', BOTHER: 'muse'});
+  const valid = '[/ai-group:reply:' + ROOM + ':message-00000001:duet:1798426000.000001]';
+  const managed = (i, text, over = {}) => reply(i, {bot_id: 'BOWNER', text, ...over});
+  const messages = [
+    managed(1, '【Duet】prefix only'),
+    managed(2, '【Muse】mismatch\n\n' + valid),
+    managed(3, '【Duet】foreign\n\n' + valid.replace(ROOM, 'a'.repeat(32))),
+    managed(4, '【Duet】untrusted\n\n' + valid, {bot_id: 'BUNKNOWN'}),
+    managed(5, '【Duet】nested\n\n' + valid + '\n\n[/ai-group:msg:' + ROOM + ':message-00000001]'),
+    managed(6, '【dUeT】valid\n\n' + valid),
+    managed(7, 'bot\n\n' + valid, {bot_id: 'BOTHER'}),
+    managed(8, 'invalid\n\n[/ai-group:root:' + ROOM + ':message-00000001]'),
+    managed(9, 'invalid\n\n[/ai-group:msg:' + ROOM + ':message-00000001:duet:1798426000.000001]'),
+    managed(10, 'invalid\n\n[/ai-group:reply:' + ROOM + ':message-00000001]'),
+    managed(11, 'invalid\n\n[/ai-group:msg:' + ROOM + ']'),
+    managed(12, 'invalid wrapper\n\n' + valid),
+  ];
+  const report = await run(d, {messages}, {authorOf, apply: true, snapshotDir: dir()});
+  assert.equal(report.create, 12);
+  const rows = openLedger(d).rowsOf(ROOM);
+  assert.deepEqual(rows.map(r => r.author), ['user','user','user','user','user','duet','muse','user','user','user','user','user']);
+  assert.ok(rows.slice(0,4).every((r,i) => r.body === messages[i].text && r.marker === null));
+  assert.ok(rows[4].body.endsWith(valid), 'inner user-supplied marker stays visible');
+  assert.equal(rows[5].body, 'valid');
+});
+
+test('managed GAS-first row reconciles without edit and explicit agent deletion without sender stays sticky', () => {
+  const d = dir(), ledger = openLedger(d), authorOf = authorResolver({BOWNER: 'user'});
+  const marker = 'reply:' + ROOM + ':message-00000001:duet:1798426000.000001';
+  const agent = reply(1, {bot_id:'BOWNER', text: '【Duet】&lt;x&gt;\n\n[/ai-group:' + marker + ']'});
+  const row = {room_id: ROOM, channel_id: CH, slack_ts: agent.ts, thread_ts: THREAD, client_message_id: 'gas:original', author: 'duet', body: '<x>', attachments: [], created_at: new Date(Number(agent.ts)*1000).toISOString(), marker, delivery: 'final'};
+  assert.equal(ledger.upsert(row).status, 201);
+  const args = {ledger, room_id: ROOM, channel_id: CH, thread_ts: THREAD, authorOf, observedAt: now};
+  const report = reconcile({...args, messages:[agent]});
+  assert.deepEqual([report.duplicate, report.edit, report.conflict], [1,0,0]);
+  const deleted = reconcile({...args, messages:[reply(1, {user:undefined, text:undefined, subtype:'tombstone'})]});
+  assert.equal(deleted.delete, 1);
+  assert.equal(ledger.rowsOf(ROOM)[0].author, 'duet');
+  assert.ok(ledger.rowsOf(ROOM)[0].deleted_at);
+  assert.equal(reconcile({...args, messages:[agent]}).duplicate, 1);
+});
