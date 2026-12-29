@@ -114,19 +114,60 @@ Tear-down after QA: stop `ze-group@staging`, restore the fake-Slack `config.json
 remove the real `slackToken` from `secrets.json`, delete the staging-real data dir, then
 (owner) uninstall the app / revoke its token and archive the test channel.
 
+### Production-shaped staging run (F series, fake Slack + fake GAS)
+
+```sh
+node prototype/ze-group/staging/e2e-f.mjs     # 127.0.0.1:18941-18943, private temp dir, removed afterwards
+```
+
+One `mode: "production"` instance (authors and `gasCallbackUrl` required, 1 room / 1 channel) against
+`fake-slack.mjs` and `fake-gas.mjs` (verifies callbacks like ai-gas #71 `verifyZeCallback`). Checks F1 config and file modes,
+F2 watch and signed head callback (metadata only), F3 viewer token / HMAC / room / channel boundaries,
+F4 GAS outage (collection continues, callbacks queue and drain to the newest head), F5 restart reconciliation,
+F6 final callback, F7 rollback `enabled:false` (503, reads OK, zero Slack calls), F8 06 dry-run → `--apply --snapshot-dir` → `--rollback`
+byte-identical, F9 no secret in the log. Prints counts and verdicts only. It touches no systemd unit, no real Slack and no GAS.
+
 ## Cut-over (production). Each step needs separate approval; none has been done.
 
-1. Merge this PR. `setup.sh` does not install the unit.
-2. Create `~/.config/ze-group-production/` with a new HMAC secret and a Slack token that has read scope for the group channel. This is a secret configuration change. Hand the same HMAC secret to GAS Script Properties (05).
-3. `systemctl --user enable --now ze-group@production` on a new port. Check `/healthz`.
-4. Run 06 `migrate.mjs` dry-run per active room. Then `--apply --snapshot-dir` with the collector for that room stopped.
-5. Add the nginx route (`/ze-group/` → 127.0.0.1:<port>, `proxy_buffering off` for SSE). This is a routing change.
-6. GAS feature flag on (05). New group threads call `watch` and `final`. Browsers read from ze.
-7. Watch head_seq, conflicts, and failure counts in the journal for 48 h before old GAS scanning is retired.
+Fixed scope for the first cut-over: **one room, one channel**. `service.mjs` accepts lists of
+one or more entries, so this is an operating rule. Production `config.json` has exactly one `allowRooms`
+entry and one `allowChannels` entry. GAS `ZE_GROUP_ROOMS` names that same single room (never `*`).
+
+0. Baseline: record the UrlFetch counts for the last 3 PT days before anything changes:
+   `GET <ai-gas /exec>?action=urlfetch_stats` (stats token or owner session). Keep only the numbers.
+1. Merge the PR. `setup.sh` does not install the unit.
+2. Slack app (owner): a new internal app with bot scopes for reading the one group channel only:
+   `channels:history` for a public channel, or `groups:history` for a private one. No `chat:write`, no other scope.
+   Invite it to that channel only. Keep the scope screen as evidence (no token in it).
+3. Secrets (owner, by hand). `~/.config/ze-group-production/` is 0700. `secrets.json` is 0600 `{hmacSecret, slackToken}`.
+   `hmacSecret` is new (32+ chars). Put the same value in the GAS Script Property `ZE_GROUP_HMAC_SECRET` (05).
+   The token goes in through `set-slack-token.py`. Never print a value, or put it in argv, env or logs.
+4. `config.json` (0600): `mode:"production"`, `listenHost:"127.0.0.1"`, a new `listenPort` (not 18931/18941), a new `dataDir`,
+   `allowRooms:[<room>]`, `allowChannels:[<channel>]`, `authors` (agent bot ids → muse/instinct/duet),
+   `gasCallbackUrl:<GAS /exec>`, `allowOrigins:[<https origin of /ai>]`, `pollIntervalMs:20000`, `reconcileIntervalMs:900000`.
+   Start with `"enabled": false`.
+5. systemd: `cp prototype/ze-group/systemd/ze-group@.service ~/.config/systemd/user/`. Don't add a drop-in: production runs `~/.dotfiles` master.
+   Run `systemctl --user daemon-reload && systemctl --user enable --now ze-group@production`.
+   `/healthz` → `mode:"production", enabled:false`. In the journal, `grep -c xox` → 0.
+6. 06 per room, with that room's collector stopped (`enabled:false`, or no watch for it):
+   `migrate.mjs --dir <dataDir> --room <room> --channel <ch> --thread <ts> [--authors authors.json]` dry-run. Review the counts and `head_seq`.
+   Then run the same with `--apply --snapshot-dir <dir>`. Keep the manifest path for rollback.
+7. nginx (routing change): `location /ze-group/ { proxy_pass http://127.0.0.1:<port>/; proxy_buffering off; proxy_read_timeout 1h; }`.
+   Run `nginx -t` before the reload. GAS (`ZE_GROUP_BASE_URL`) and the browser both use this https route. Each route keeps its own auth (HMAC / viewer token).
+8. `enabled:true`, restart. GAS (05): `ZE_GROUP_ROOMS=<the one room>`, `ZE_GROUP_ENABLED=true`. New threads in that room call `watch`/`final`. The browser reads from ze.
+   Run the read-only regression on production (Instinct A6/B3/B4/C6).
+9. Observe that one room (head_seq, conflicts, `gas_notify_pending`, failures in the journal). Then compare UrlFetch with step 0
+   on the same `urlfetch_stats` call for the same weekday/PT window. This is the success metric.
+10. Stage the next room: add **one** room id to `allowRooms` and `ZE_GROUP_ROOMS` (and its channel to `allowChannels` if it is new).
+    Run 06 for it (step 6), restart, observe, and repeat. Retire GAS scanning for a room only after 48 h clean.
 
 ## Rollback to the existing GAS route
 
-- Primary: switch the GAS feature flag off (05). GAS scanning resumes and browsers read through GAS again. ze needs no change.
-- ze side: set `"enabled": false` and restart. Reads keep working; watch and final return 503 and nothing polls Slack. Or run `systemctl --user stop ze-group@<inst>`.
-- Data: the JSONL files are append-only. 06 `--rollback <manifest>` restores a pre-apply snapshot byte for byte, verified by sha256.
-- Nothing in the GAS path is deleted by this service, so rollback needs no data restore on the GAS side.
+Order: GAS flag → ze `enabled:false` → data (06 `--rollback`).
+
+1. Primary: switch the GAS feature flag off (05), or remove the room from `ZE_GROUP_ROOMS`. GAS scanning resumes and browsers read through GAS again.
+2. ze side: set `"enabled": false` and restart. Reads keep working. watch and final return 503, and nothing polls Slack. Or run `systemctl --user stop ze-group@<inst>`.
+3. Data, only if a 06 `--apply` must be undone: **stop the watch/collector for that room first** (`enabled:false` or the service stopped).
+   A running instance runs a full reconciliation at start and on its timer, which brings the ledger back to Slack's current state over the restored file.
+   Then `migrate.mjs --dir <dataDir> --rollback <manifest>` restores the pre-apply snapshot byte for byte (sha256 verified).
+- The JSONL files are append-only. Nothing in the GAS path is deleted by this service, so rollback needs no data restore on the GAS side.
