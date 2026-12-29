@@ -59,6 +59,9 @@ export function reconcile({ledger, room_id, channel_id, thread_ts, messages, aut
   const seen = new Set();
   const sorted = [...messages].filter(m => TS.test(m?.ts ?? '')).sort((a, b) => Number(a.ts) - Number(b.ts) || (a.ts < b.ts ? -1 : 1));
   c.invalid += messages.length - sorted.length;
+  // A malformed timestamp means this is not a trustworthy full read. Do
+  // nothing (especially no absence tombstones), even for otherwise valid rows.
+  if (c.invalid) { c.slack_messages = new Set(sorted.map(m=>m.ts)).size; return c; }
   // A repeated logical marker at another Slack ts makes a complete read
   // ambiguous. Check before writes/deletes, including historical ledger rows.
   const markerKeys = new Map();
@@ -103,6 +106,9 @@ export function reconcile({ledger, room_id, channel_id, thread_ts, messages, aut
     else if (r.message.deleted_at) c.delete += 1;
     else { c.edit += 1; if (forced) c.forced_edit += 1; }
   }
+  // A read containing any invalid row or conflict is not a trustworthy
+  // absence witness. Preserve live rows until a clean, complete read.
+  if (c.conflict || c.invalid) return c;
   // Absence pass: known, live, Slack-origin, not returned by a complete read => deleted in Slack.
   // Origin contract (04/05): only rows ze collected from Slack (`slack:<channel>:<ts>`) are
   // tombstoned by absence. GAS-origin rows (any other client_message_id) are kept and counted;
