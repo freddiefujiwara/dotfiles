@@ -138,7 +138,9 @@ test('author / thread mismatches are conflicts, counted and never overwritten', 
   // A brand-new row whose client id is taken elsewhere surfaces as a 409 conflict too.
   const l = openLedger(d);
   const c = reconcile({ledger: {rowsOf: () => [], upsert: () => ({ok: false, status: 409}), tombstone: () => ({})}, room_id: ROOM, channel_id: CH, thread_ts: THREAD, messages: [reply(9), {ts: 'bad'}, reply(9)], authorOf: () => 'user', observedAt: now});
-  assert.deepEqual([c.conflict, c.invalid, c.duplicate], [1, 1, 1]);
+  assert.deepEqual([c.conflict, c.invalid, c.duplicate], [0, 1, 0]); // malformed ts aborts before any writes
+  const duplicate = reconcile({ledger: {rowsOf: () => [], upsert: () => ({ok:false,status:409}), tombstone:()=>({})},room_id:ROOM,channel_id:CH,thread_ts:THREAD,messages:[reply(9),reply(9)],authorOf:()=> 'user',observedAt:now});
+  assert.deepEqual([duplicate.conflict,duplicate.invalid,duplicate.duplicate],[1,0,1]);
   assert.equal(l.head(ROOM), 2);
   const inv = reconcile({ledger: openLedger(dir()), room_id: ROOM, channel_id: CH, thread_ts: THREAD, messages: [reply(4, {files: [{id: 'bad'}]})], authorOf: () => 'user', observedAt: now});
   assert.equal(inv.invalid, 1);
@@ -408,4 +410,28 @@ test('reconcile refuses marker identity change on same Slack timestamp even if b
   const changed=await run(d,{messages:[make('message-00000002')]},{authorOf,apply:true,snapshotDir:dir()});
   assert.deepEqual([changed.ok,changed.conflict,changed.duplicate,changed.applied],[false,1,0,0]);
   assert.equal(sha(file(d)),before);
+});
+
+test('malformed timestamp or conflicting/invalid row never witnesses absence or tombstones a live row', () => {
+  const d=dir(), ledger=openLedger(d), args={ledger,room_id:ROOM,channel_id:CH,thread_ts:THREAD,authorOf:()=> 'user',observedAt:now};
+  const keep=reply(1), other=reply(2);
+  assert.equal(reconcile({...args,messages:[keep,other]}).create,2);
+  const before=sha(file(d)), head=ledger.head(ROOM);
+  const badTs=reconcile({...args,messages:[{ts:'not-ts'},reply(3)]});
+  assert.deepEqual([badTs.invalid,badTs.create,badTs.delete],[1,0,0]);
+  assert.equal(ledger.head(ROOM),head);
+  assert.equal(sha(file(d)),before);
+  // A valid timestamp with invalid attachment still cannot prove that another
+  // previously seen row disappeared.
+  const badRow=reconcile({...args,messages:[reply(3,{files:[{id:'bad-id'}]})]});
+  assert.deepEqual([badRow.invalid,badRow.delete],[1,0]);
+  assert.equal(sha(file(d)),before);
+  const conflict=reconcile({...args,authorOf:()=> 'muse',messages:[keep]});
+  assert.deepEqual([conflict.conflict,conflict.delete],[1,0]);
+  assert.equal(ledger.head(ROOM),head);
+  assert.equal(sha(file(d)),before);
+  assert.ok(ledger.rowsOf(ROOM).every(r=>!r.deleted_at));
+  // A later clean full read is the only permitted absence witness.
+  assert.equal(reconcile({...args,messages:[keep]}).delete,1);
+  assert.ok(ledger.rowsOf(ROOM).find(r=>r.slack_ts===other.ts).deleted_at);
 });
