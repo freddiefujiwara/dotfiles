@@ -38,6 +38,8 @@ export function createCollector({ledger, slackReplies, authorOf, now = () => Dat
     return k;
   }
   function markFinal(key, at = now()) { const w = watches.get(key); if (w && w.finalAt === null) w.finalAt = at; }
+  // New activity after final (a later watch): clear final/stopped. The 48 h start rule still applies.
+  function revive(key) { const w = watches.get(key); if (w) { w.finalAt = null; w.stopped = false; } }
   const active = w => !w.stopped && now() - w.startedAt < STOP_AFTER_START_MS && (w.finalAt === null || now() - w.finalAt < STOP_AFTER_FINAL_MS);
 
   // One pass. On a transport failure the cursor is not advanced, so the next
@@ -74,5 +76,5 @@ export function createCollector({ledger, slackReplies, authorOf, now = () => Dat
   // After a verified full read, incremental polling may continue from its newest ts.
   function advance(key, ts) { const w = watches.get(key); if (w && TS.test(ts ?? '') && (!w.oldest || Number(ts) > Number(w.oldest))) w.oldest = ts; }
 
-  return {watch, markFinal, poll, advance, active: key => { const w = watches.get(key); return Boolean(w && active(w)); }};
+  return {watch, markFinal, revive, poll, advance, active: key => { const w = watches.get(key); return Boolean(w && active(w)); }};
 }

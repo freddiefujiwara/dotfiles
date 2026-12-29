@@ -198,7 +198,7 @@ test('HTTP: GAS posts, browser reads + SSE resume, zero GAS calls on reload', as
   const m = msg({marker: 'route:x:duet'});
   let r = await gas(`/rooms/${ROOM}/messages`, m);
   assert.equal(r.status, 201); const created = await r.json();
-  assert.deepEqual(Object.keys(created).sort(), ['delivery', 'duplicate', 'marker', 'ok', 'seq']); // metadata only
+  assert.deepEqual(Object.keys(created).sort(), ['client_message_id', 'delivery', 'duplicate', 'marker', 'ok', 'seq']); // metadata only
   assert.equal((await gas(`/rooms/${ROOM}/messages`, m)).status, 200);
   assert.equal((await gas(`/rooms/${ROOM}/messages`, {...m, body: 'x'})).status, 409);
   assert.equal((await gas(`/rooms/${ROOM}/messages`, {...m, room_id: OTHER})).status, 400);

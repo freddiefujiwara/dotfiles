@@ -78,7 +78,7 @@ test('watch → full read over HTTP, paged; browser reads with per-user token on
     // Logs never carry bodies or tokens.
     assert.ok(!JSON.stringify(logs).includes('parent') && !JSON.stringify(logs).includes('xoxb'));
     const h = await (await fetch(base + '/healthz')).json();
-    assert.deepEqual(h, {ok: true, mode: 'test', enabled: true, slack: true, watches: 1});
+    assert.deepEqual(h, {ok: true, mode: 'test', enabled: true, slack: true, watches: 1, gas_notify_pending: null});
   } finally { await svc.stop(); slack.srv.close(); }
 });
 
