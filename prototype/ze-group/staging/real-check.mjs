@@ -17,16 +17,28 @@ import {randomBytes} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {sign} from '../auth.mjs';
 import {loadConfig} from '../service.mjs';
-import {readWholeThread, slackWebReplies} from '../migrate.mjs';
+import {readWholeThread, slackWebReplies, authorResolver} from '../migrate.mjs';
+
+import {fromSlack} from '../slack-collect.mjs';
 
 const TS = /^\d{10}\.\d{6}$/;
 
 // Ledger rows vs. Slack messages, by slack_ts. Pure: unit-tested without the network.
-export function compareThread(rows, slackMessages) {
+export function compareThread(rows, slackMessages, config = null) {
   const live = rows.filter(r => !r.deleted_at).map(r => r.slack_ts);
-  const want = slackMessages.filter(m => TS.test(m?.ts ?? '') && m.subtype !== 'tombstone').map(m => m.ts);
+  const source = slackMessages.filter(m => TS.test(m?.ts ?? '') && !['tombstone', 'message_deleted'].includes(m.subtype));
+  const expected = config ? source.map(message => fromSlack({room_id:config.allowRooms[0],channel_id:config.allowChannels[0],message,authorOf:authorResolver(config.authors)})).filter(Boolean) : null;
+  const want = expected ? expected.map(m => m.slack_ts) : source.map(m => m.ts);
+  const byTs = new Map(rows.filter(r => !r.deleted_at).map(r => [r.slack_ts,r]));
+  const extraChecks = expected ? {
+    source_records: source.length,
+    author_counts: Object.fromEntries(['user','muse','instinct','duet'].map(author => [author, expected.filter(row => row.author === author).length])),
+    author_mismatch: expected.filter(row => byTs.has(row.slack_ts) && byTs.get(row.slack_ts).author !== row.author).length,
+    body_mismatch: expected.filter(row => byTs.has(row.slack_ts) && byTs.get(row.slack_ts).body !== row.body).length,
+  } : {};
   const have = new Set(live), need = new Set(want);
   return {
+    ...extraChecks,
     slack: want.length,
     ledger: live.length,
     missing: want.filter(t => !have.has(t)),
@@ -61,7 +73,7 @@ async function main(argv) {
   const list = async (after = 0) => (await fetch(`${ZE}/rooms/${ROOM}/messages?after_seq=${after}&limit=200`, {headers: {authorization: `Bearer ${view}`}})).json();
   // One direct full read (limit 200, cursor-followed) for the comparison.
   const slackNow = () => readWholeThread({slackReplies: slackWebReplies(secrets.slackToken, fetch, config.slackApiBase), channel, ts: thread});
-  const compare = async () => { const l = await list(); return {head_seq: l.head_seq, ...compareThread(l.messages, await slackNow())}; };
+  const compare = async () => { const l = await list(); return {head_seq: l.head_seq, ...compareThread(l.messages, await slackNow(), config)}; };
 
   if (phase === 'watch') {
     const w = await gas('POST', `/rooms/${ROOM}/watch`, watchBody);
