@@ -207,6 +207,46 @@ test('service: head and final reach GAS signed; re-watch after final revives the
   } finally { await close(); g.srv.close(); }
 });
 
+test('restart restores a stopped final, but only for permitted watches and when enabled', async () => {
+  const g = await fakeGas();
+  const clock = clockAt(T0), dataDir = privDir();
+  const over = {gasCallbackUrl: g.url, dataDir};
+  try {
+    const first = await boot({clock, over});
+    try {
+      const wb = {room_id: ROOM, channel_id: CH, thread_ts: THREAD};
+      assert.equal((await gas(first.base, 'POST', `/rooms/${ROOM}/watch`, wb, clock)).status, 200);
+      await first.svc.notifier.flush();
+      g.state.fail = 10;
+      assert.equal((await gas(first.base, 'POST', `/rooms/${ROOM}/final`, wb, clock)).status, 200);
+      await first.svc.notifier.flush();
+      assert.equal(first.svc.notifier.pending(), 1);
+      clock.t += 16 * 60 * 1000;
+      await first.svc.tickAll();
+      assert.equal((await (await fetch(first.base + '/healthz')).json()).watches, 0);
+    } finally { await first.close(); }
+    const file = path.join(dataDir, 'watches.json');
+    const watches = JSON.parse(fs.readFileSync(file));
+    fs.writeFileSync(file, JSON.stringify([...watches, {...watches[0], room_id: OTHER}]));
+    g.state.fail = 0;
+    g.state.calls.length = 0;
+    const disabled = await boot({clock, over: {...over, enabled: false}});
+    try {
+      await disabled.svc.notifier.flush();
+      assert.equal(g.state.calls.length, 0);
+    } finally { await disabled.close(); }
+    const restored = await boot({clock, over});
+    try {
+      await restored.svc.notifier.flush();
+      assert.equal(restored.svc.notifier.pending(), 0);
+      assert.equal((await (await fetch(restored.base + '/healthz')).json()).watches, 0);
+      assert.equal(g.state.calls.length, 1);
+      assert.ok(gasVerify(g.state.calls[0]));
+      assert.deepEqual(JSON.parse(g.state.calls[0].event_json), {type: 'final', room_id: ROOM, head_seq: 1});
+    } finally { await restored.close(); }
+  } finally { g.srv.close(); fs.rmSync(dataDir, {recursive: true, force: true}); }
+});
+
 test('loadConfig: production needs authors and gasCallbackUrl; origins must be https', () => {
   const d = privDir();
   const secrets = path.join(d, 's.json'); fs.writeFileSync(secrets, JSON.stringify({hmacSecret: SECRET}), {mode: 0o600});
