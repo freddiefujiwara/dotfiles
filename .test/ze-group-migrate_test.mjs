@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {openLedger} from '../prototype/ze-group/ledger.mjs';
-import {fromSlack, managedSlackMessage, createCollector} from '../prototype/ze-group/slack-collect.mjs';
+import {fromSlack, managedSlackMessage, directOwnerSlackMessage, createCollector} from '../prototype/ze-group/slack-collect.mjs';
 import {migrate, rollback, snapshot, readWholeThread, reconcile, main, authorResolver, slackWebReplies} from '../prototype/ze-group/migrate.mjs';
 
 const ROOM = 'f4866e1072011faacfadb7f17061e768';
@@ -312,6 +312,9 @@ test('new parser branches: empty text, exact root and exact trailing marker', ()
   const rootMarker = '\n\n[/ai-group:root:' + ROOM + ']';
   const text = '/ai グループ: title' + rootMarker;
   assert.equal(managedSlackMessage({}, ROOM), null);
+  assert.equal(directOwnerSlackMessage({thread_ts:THREAD},ROOM),null);
+  assert.equal(directOwnerSlackMessage({ts:THREAD,thread_ts:THREAD},ROOM),null);
+  assert.equal(directOwnerSlackMessage({ts:THREAD},ROOM),null);
   assert.deepEqual(managedSlackMessage({text, ts:THREAD, thread_ts:THREAD}, ROOM), {skip:true});
   assert.equal(managedSlackMessage({text, ts:reply(1).ts, thread_ts:THREAD}, ROOM), null);
   assert.equal(managedSlackMessage({text:'other'+rootMarker, ts:THREAD}, ROOM), null);
