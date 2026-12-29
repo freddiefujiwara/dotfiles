@@ -255,3 +255,46 @@ test('subscriber: a head notice during an in-flight read is not lost; read failu
   const bad = createSubscriber({fetchPage: async () => ({ok: false})});
   await assert.rejects(bad.catchUp(), /read failed/);
 });
+
+test('managed marker collision is rejected, including delivery and legacy ambiguous lookup', () => {
+  const d=dir(), l=openLedger(d), marker='reply:'+ROOM+':message-00000001:duet:1798426000.000001';
+  const a=msg({author:'duet',marker}), b=msg({author:'duet',marker});
+  assert.equal(l.upsert(a).status,201);
+  assert.equal(l.upsert(b).status,409);
+  assert.equal(l.upsert({...b,marker:null}).status,201);
+  assert.equal(l.setDelivery({room_id:ROOM,client_message_id:b.client_message_id,delivery:'final',marker}).status,409);
+  assert.equal(l.upsert({...a,marker:'reply:other'}).status,409);
+  assert.equal(l.findByMarker(ROOM,marker).client_message_id,a.client_message_id);
+  assert.equal(l.findByMarker(ROOM,null),null);
+  // Historical file written by an older implementation may already be ambiguous.
+  const f=path.join(d,ROOM+'.jsonl'), rows=fs.readFileSync(f,'utf8').trim().split('\n').map(JSON.parse);
+  rows[1].row.marker=marker;
+  fs.writeFileSync(f, rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
+  assert.equal(openLedger(d).findByMarker(ROOM,marker),null);
+});
+
+test('relay notice stays visible and equivalent GAS reply is idempotent, valid maximum ID accepted', () => {
+  const notice='\n\n（応答の添付はこのグループに転載していません。）';
+  const id='x'.repeat(80), marker='reply:'+ROOM+':'+id+':instinct:1798426000.000001';
+  const gasId='gas:'+marker.slice(6);
+  assert.equal(gasId.length,144);
+  const gas=msg({client_message_id:gasId,marker,author:'instinct',body:'actual'+notice});
+  const slack={...gas,client_message_id:'slack:'+CH+':'+gas.slack_ts};
+  for (const first of ['slack','gas']) {
+    const l=openLedger(dir());
+    assert.equal(l.upsert(first==='slack'?slack:gas).status,201);
+    assert.equal(l.upsert(first==='slack'?gas:slack).duplicate,true,'genuine suffix never deleted');
+    assert.equal(l.rowsOf(ROOM)[0].body,'actual'+notice);
+  }
+  const withNotice={...slack,body:gas.body+notice};
+  for (const first of ['slack','gas']) {
+    const l=openLedger(dir());
+    assert.equal(l.upsert(first==='slack'?withNotice:gas).status,201);
+    assert.equal(l.upsert(first==='slack'?gas:withNotice).status,200);
+    assert.equal(l.rowsOf(ROOM)[0].body,withNotice.body);
+    assert.equal(l.upsert(gas).duplicate,true);
+    assert.equal(l.upsert({...gas,body:'arbitrary'}).status,409);
+  }
+  const l=openLedger(dir());
+  assert.equal(l.upsert({...gas,client_message_id:gasId+'x'}).status,400);
+});
