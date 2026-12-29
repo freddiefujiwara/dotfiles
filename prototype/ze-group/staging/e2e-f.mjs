@@ -116,17 +116,57 @@ try {
   check('F5_restart_reconcile', (await health()).watches === 1 && l5.messages.find(m => m.slack_ts === '1798500003.000100')?.deleted_at &&
     ts5.includes('1798500005.000100') && ts5.length === new Set(ts5).size, {head_seq: l5.head_seq, rows: l5.messages.length});
 
+  // F10 loss of an in-memory head notification on restart, with no new Slack
+  // changes: replay exactly one current signed head, not an extra ledger row.
+  await until(async () => (await health()).gas_notify_pending === 0);
+  await ctl(GAS, 'fail', {on: true});
+  await ctl(SLACK, 'post', {ts: '1798500007.000100', thread_ts: THREAD, text: 'm7'});
+  const queuedHead = await until(async () => (await list()).head_seq > l5.head_seq &&
+    (await health()).gas_notify_pending > 0);
+  const h10 = (await list()).head_seq, rows10 = (await list()).messages.length;
+  await stopSvc();
+  const before10 = (await gasEvents()).accepted.length;
+  await ctl(GAS, 'fail', {on: false});
+  await startSvc();
+  const recovered10 = await until(async () => (await gasEvents()).accepted.slice(before10)
+    .some(e => e.type === 'head' && e.head_seq === h10) && (await health()).gas_notify_pending === 0, 20000);
+  await sleep(2500);
+  const e10 = (await gasEvents()).accepted.slice(before10);
+  check('F10_restart_replays_pending_head', queuedHead && recovered10 && e10.length === 1 &&
+    e10[0].type === 'head' && e10[0].room_id === ROOM && e10[0].head_seq === h10 &&
+    e10[0].keys === 'head_seq,room_id,type' && (await list()).head_seq === h10 &&
+    (await list()).messages.length === rows10, {queued: queuedHead, recovered: recovered10, notifications: e10.length});
+
   // F6 final → signed final callback.
   const f = await gas('POST', `/rooms/${ROOM}/final`, watchBody);
   await until(async () => (await gasEvents()).accepted.some(e => e.type === 'final'));
   check('F6_final_callback', f.status === 200 && (await gasEvents()).accepted.some(e => e.type === 'final' && e.room_id === ROOM), {final: f.status});
 
+  // F11 final notification lost over another restart: resend final, not head.
+  await ctl(GAS, 'fail', {on: true});
+  const f11 = await gas('POST', `/rooms/${ROOM}/final`, watchBody);
+  const queuedFinal = await until(async () => (await health()).gas_notify_pending > 0);
+  const h11 = (await list()).head_seq;
+  await stopSvc();
+  const before11 = (await gasEvents()).accepted.length;
+  await ctl(GAS, 'fail', {on: false});
+  await startSvc();
+  const recovered11 = await until(async () => (await gasEvents()).accepted.slice(before11)
+    .some(e => e.type === 'final' && e.head_seq === h11) && (await health()).gas_notify_pending === 0, 20000);
+  await sleep(2500);
+  const e11 = (await gasEvents()).accepted.slice(before11);
+  check('F11_restart_replays_pending_final', f11.status === 200 && queuedFinal && recovered11 &&
+    e11.length === 1 && e11[0].type === 'final' && e11[0].room_id === ROOM &&
+    e11[0].head_seq === h11 && e11[0].keys === 'head_seq,room_id,type' &&
+    (await list()).head_seq === h11 && !Object.keys((await gasEvents()).rejected).length,
+    {queued: queuedFinal, recovered: recovered11, notifications: e11.length});
+
   // F7 rollback step 2: enabled:false → watch/final 503, reads still work, Slack is not polled.
   writeCfg({...config, enabled: false});
   await stopSvc(); await startSvc();
-  const c0 = await slackCalls(); await sleep(5000); const c1 = await slackCalls();
+  const c0 = await slackCalls(), n0 = (await gasEvents()).accepted.length; await sleep(5000); const c1 = await slackCalls();
   const r7 = {watch: (await gas('POST', `/rooms/${ROOM}/watch`, watchBody)).status, read: (await get(ROOM, viewer(ROOM, now() + 300))).status, slack_calls_in_5s: c1 - c0};
-  check('F7_rollback_enabled_false', r7.watch === 503 && r7.read === 200 && r7.slack_calls_in_5s === 0, r7);
+  check('F7_rollback_enabled_false', r7.watch === 503 && r7.read === 200 && r7.slack_calls_in_5s === 0 && (await gasEvents()).accepted.length === n0, r7);
 
   // F8 06 dry-run → --apply --snapshot-dir (collector stopped) → --rollback, byte-identical.
   await stopSvc(); // collector for this room stopped (RUNBOOK: stop the watch first)
