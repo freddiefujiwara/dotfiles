@@ -35,7 +35,7 @@ case "$VOICE_MODE" in
   openai) openai.fm.sh "$SPEAK" "$TEMP_MP3" ;;
   gtts) gtts-cli "$SPEAK" -l ja -o "$TEMP_MP3" ;;
   *)
-    if ! "$HOME/.local/bin/edge-tts" --voice ja-JP-NanamiNeural --text "$SPEAK" --write-media "$TEMP_MP3" 2>/dev/null || [[ ! -s $TEMP_MP3 ]]; then
+    if ! edge-tts --voice ja-JP-NanamiNeural --text "$SPEAK" --write-media "$TEMP_MP3" 2>/dev/null || [[ ! -s $TEMP_MP3 ]]; then
       gtts-cli "$SPEAK" -l ja -o "$TEMP_MP3"
     fi
     ;;
