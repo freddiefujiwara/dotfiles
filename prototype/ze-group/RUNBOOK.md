@@ -125,7 +125,7 @@ One `mode: "production"` instance (authors and `gasCallbackUrl` required, 1 room
 F2 watch and signed head callback (metadata only), F3 viewer token / HMAC / room / channel boundaries,
 F4 GAS outage (collection continues, callbacks queue and drain to the newest head), F5 restart reconciliation,
 F6 final callback, F7 rollback `enabled:false` (503, reads OK, zero Slack calls), F8 06 dry-run → `--apply --snapshot-dir` → `--rollback`
-byte-identical, F9 no secret in the log. Prints counts and verdicts only. It touches no systemd unit, no real Slack and no GAS.
+byte-identical, F9 no secret in the log, F10/F11 restart with a pending head/final callback (no new Slack changes, one signed metadata notification each). Prints counts and verdicts only. It touches no systemd unit, no real Slack and no GAS.
 
 ## Cut-over (production). Each step needs separate approval; none has been done.
 
