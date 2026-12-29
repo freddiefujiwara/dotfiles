@@ -67,8 +67,11 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
   const queues = new Map();  // key -> promise chain (poll / reconcile never overlap per thread)
   const iso = () => new Date(now()).toISOString();
   const notifier = config.gasCallbackUrl ? createGasNotifier({url: config.gasCallbackUrl, secret: secrets.hmacSecret, fetchImpl, now, log}) : null;
+  // During restart reconciliation publish one current state per recovered room,
+  // rather than sending intermediate ledger changes and then the same head again.
+  const recovering = new Set();
   const kick = () => { notifier?.flush().catch(e => log({event: 'error', error: e.message})); };
-  if (notifier) ledger.subscribe(e => { if (rooms.has(e.room_id)) { notifier.head(e.room_id, e.seq); kick(); } });
+  if (notifier) ledger.subscribe(e => { if (rooms.has(e.room_id) && !recovering.has(e.room_id)) { notifier.head(e.room_id, e.seq); kick(); } });
 
   const persist = () => writeAtomic(watchFile, JSON.stringify([...watches.values()].map(({room_id, channel_id, thread_ts, finalAt, stopped}) =>
     ({room_id, channel_id, thread_ts, finalAt, stopped}))) + '\n');
@@ -152,7 +155,7 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
       const w = watches.get(key);
       if (w.finalAt === null) { w.finalAt = now(); collector.markFinal(key, w.finalAt); }
       persist();
-      if (notifier) { notifier.final(w.room_id, ledger.head(w.room_id)); kick(); }
+      if (notifier && !recovering.has(w.room_id)) { notifier.final(w.room_id, ledger.head(w.room_id)); kick(); }
       return {ok: true, status: 200, final_at: new Date(w.finalAt).toISOString(), reconcile: r.ok ? {ok: true, head_seq: r.head_seq} : {ok: false, error: r.error}};
     },
   };
@@ -175,11 +178,26 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
         if (rooms.has(w.room_id) && channels.has(w.channel_id)) addWatch(w);
       }
     }
+    if (notifier && collector && config.enabled) {
+      for (const w of watches.values()) recovering.add(w.room_id);
+    }
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(config.listenPort, config.listenHost, resolve); });
     log({event: 'listening', mode: config.mode, port: server.address().port, watches: watches.size});
     if (!collector || !config.enabled) return;
     // Restart: verify every live watch against a full Slack read before polling resumes.
     await Promise.all([...watches.keys()].filter(k => !watches.get(k).stopped).map(k => serial(k, () => fullReconcile(k, 'restart'))));
+    // Pending callbacks live in memory. Restore the current durable room state
+    // even when reconciliation applied zero changes. A stopped watch may still
+    // have a lost final callback. An active non-final watch takes precedence.
+    for (const room of recovering) {
+      const current = [...watches.values()].filter(w => w.room_id === room);
+      const final = current.some(w => w.finalAt !== null) &&
+        !current.some(w => !w.stopped && w.finalAt === null);
+      const head = ledger.head(room);
+      if (final) notifier.final(room, head);
+      else notifier.head(room, head);
+    }
+    if (recovering.size) { recovering.clear(); kick(); }
     timer = setTimer(() => { kick(); for (const k of watches.keys()) serial(k, () => tick(k)).catch(e => log({event: 'error', error: e.message})); }, config.pollIntervalMs);
   }
 
