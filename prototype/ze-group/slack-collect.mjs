@@ -2,6 +2,8 @@
 // one collector per watched thread, incremental by `oldest`, stops watching
 // 15 min after final or 48 h after the thread started.
 const TS = /^\d{10}\.\d{6}$/;
+const decode = text => text.replace(/&(amp|lt|gt);/g, (_, code) => ({amp: '&', lt: '<', gt: '>'})[code]);
+const GROUP_MARKER = /^\[\/ai-group:(?:root|msg|route|reply):[A-Za-z0-9:_.-]+\]$/;
 const tsMs = ts => Math.round(Number(ts) * 1000);
 export const STOP_AFTER_FINAL_MS = 15 * 60 * 1000;
 export const STOP_AFTER_START_MS = 48 * 60 * 60 * 1000;
@@ -16,15 +18,23 @@ export function managedSlackMessage(message, room_id) {
   const [, kind, room, id, recipient, ts] = match;
   if (kind === 'root') return !id && !recipient && (!message.thread_ts || message.thread_ts === message.ts) && text.startsWith('/ai グループ: ') ? {skip: true} : null;
   if (!id) return null;
-  const body = text.slice(0, match.index).replace(/&(amp|lt|gt);/g, (_, code) => ({amp: '&', lt: '<', gt: '>'})[code]);
+  const body = decode(text.slice(0, match.index));
   if (kind === 'msg') return !recipient ? {author: 'user', body, marker: `msg:${room}:${id}`} : null;
   const prefix = /^【(Muse|Instinct|Duet)】/i.exec(body);
   if (!recipient || !prefix || prefix[1].toLowerCase() !== recipient) return null;
-  // GAS passes only result.text to ze, not its generated non-forwarded-file notice.
-  const notice = '\n\n（応答の添付はこのグループに転載していません。）';
-  let content = body.slice(prefix[0].length);
-  if (content.endsWith(notice)) content = content.slice(0, -notice.length);
-  return {author: recipient, body: content, marker: `reply:${room}:${id}:${recipient}:${ts}`};
+  // Keep the visible Slack text, including any genuine or generated notice.
+  return {author: recipient, body: body.slice(prefix[0].length), marker: `reply:${room}:${id}:${recipient}:${ts}`};
+}
+
+// A directly posted owner reply has the same decoded body as GAS adoption.
+// GAS stores no Slack file refs for adoption; keep ze's refs and use the
+// deterministic adoption marker for safe reconciliation with that GAS row.
+export function directOwnerSlackMessage(message, room_id) {
+  const raw = String(message.text ?? '');
+  if (!TS.test(message.thread_ts ?? '') || !TS.test(message.ts ?? '') || message.ts <= message.thread_ts ||
+      (message.subtype && message.subtype !== 'file_share') ||
+      GROUP_MARKER.test(raw.split('\n').pop()) || /^【(?:Muse|Instinct|Duet)(?:・受付)?】/.test(raw)) return null;
+  return {author:'user', body:decode(raw), marker:`msg:${room_id}:slack-${message.ts.replace('.', '')}`};
 }
 
 // Map one Slack message to the ledger shape. `authorOf` decides user/muse/instinct/duet
@@ -35,7 +45,7 @@ export function fromSlack({room_id, channel_id, message, authorOf, observedAt = 
   if (!message || !TS.test(message.ts ?? '')) return null;
   const deleted = message.subtype === 'message_deleted' || message.subtype === 'tombstone';
   const edited = message.edited?.ts && TS.test(message.edited.ts) ? new Date(tsMs(message.edited.ts)).toISOString() : null;
-  const managed = authorOf.managed?.(message, room_id);
+  const managed = authorOf.managed?.(message, room_id) ?? authorOf.direct?.(message, room_id);
   if (managed?.skip) return null;
   return {
     room_id, channel_id,
