@@ -20,6 +20,9 @@ else
   "$PIP" install -U $outdated || exit 1
 fi
 
+# New console scripts installed by pip need mise shims (e.g. edge-tts).
+"$HOME/.local/bin/mise" reshim || true
+
 fail=0
 for tool in yt-dlp certbot catt gtts-cli edge-tts; do
   if "$BIN/$tool" --version >/dev/null 2>&1; then
