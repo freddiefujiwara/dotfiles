@@ -15,7 +15,7 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {openLedger, validRoom} from './ledger.mjs';
-import {fromSlack} from './slack-collect.mjs';
+import {fromSlack, managedSlackMessage} from './slack-collect.mjs';
 
 const TS = /^\d{10}\.\d{6}$/;
 const CHANNEL = /^[CDG][A-Z0-9]{8,12}$/;
@@ -64,8 +64,10 @@ export function reconcile({ledger, room_id, channel_id, thread_ts, messages, aut
     c.slack_messages += 1;
     const ev = fromSlack({room_id, channel_id, message: msg, authorOf, observedAt});
     const prev = known.get(msg.ts);
+    if (!ev) continue; // managed root is a routing record, not a visible message
     let forced = false;
     if (prev) {
+      if (ev.deleted_at) { ev.author = prev.author; ev.thread_ts = prev.thread_ts; }
       // Judge against the stored latest state (not the create fingerprint), so a re-run after
       // a forced edit is a plain duplicate. Identity mismatches are conflicts, never overwritten.
       if (prev.author !== ev.author || prev.thread_ts !== ev.thread_ts) { c.conflict += 1; continue; }
@@ -196,7 +198,10 @@ export function slackWebReplies(token, fetchImpl = fetch, base = 'https://slack.
 
 // authors file: {"<slack user/bot id>": "muse" | "instinct" | "duet" | "user"}; others => user.
 export function authorResolver(map = {}) {
-  return m => map[m.bot_id] ?? map[m.user] ?? 'user';
+  const mapped = m => map[m.bot_id] ?? map[m.user];
+  const resolve = m => mapped(m) ?? 'user';
+  resolve.managed = (m, room) => mapped(m) === 'user' ? managedSlackMessage(m, room) : null;
+  return resolve;
 }
 
 export async function main(argv, {env = process.env, out = s => process.stdout.write(s + '\n'), fetchImpl = fetch} = {}) {
