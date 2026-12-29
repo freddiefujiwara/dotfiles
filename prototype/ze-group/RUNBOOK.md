@@ -71,7 +71,7 @@ dry-run reports conflicts and exits nonzero. Ambiguous historical marker lookup 
 For first backfill, compare visible row counts (exclude the managed root), author counts, and zero conflicts before enabling.
 If any old ledger used the previous author/body rules, do not reuse it: keep it intact and backfill a fresh private ledger after approval.
 
-Status codes: 401 unsigned or bad signature, stale timestamp, or replayed nonce; 404 room not in `allowRooms`; 400 channel not in `allowChannels`, or bad ts; 503 `enabled:false` or no Slack token.
+Status codes: 409 full reconciliation has conflicts or invalid rows (watch/final fail and stop is not committed; retry uses a full read), 401 unsigned or bad signature, stale timestamp, or replayed nonce; 404 room not in `allowRooms`; 400 channel not in `allowChannels`, or bad ts; 503 `enabled:false`, no Slack token, or incomplete/unavailable Slack read.
 
 ## Collection schedule
 
