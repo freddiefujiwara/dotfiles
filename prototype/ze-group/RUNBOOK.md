@@ -178,6 +178,35 @@ entry and one `allowChannels` entry. GAS `ZE_GROUP_ROOMS` names that same single
 10. Stage the next room: add **one** room id to `allowRooms` and `ZE_GROUP_ROOMS` (and its channel to `allowChannels` if it is new).
     Run 06 for it (step 6), restart, observe, and repeat. Retire GAS scanning for a room only after 48 h clean.
 
+## All rooms in the approved private group channel
+
+After the one-room deployment and its verification, use the separate opt-in
+`allowDynamicRooms: true` flag on ze. Do not use a wildcard for Slack channels.
+A fresh signed GAS `POST /rooms/:id/watch` can register a new room after a complete
+Slack read proves the matching root marker from the configured shared GAS bot.
+Unknown room reads, unsigned registration, other channels, mismatched roots
+and changed thread bindings remain denied. The successful watch registration
+is durable in the private watches file; the root marker, not the viewer token,
+grants admission into the configured channel. Disabling dynamic mode hides
+dynamic rooms but preserves registrations for a later resume.
+
+1. Enumerate current GAS roots in the approved channel using metadata only. Never
+   revive tombstoned roots. For non-deleted existing rooms, verify the Slack root
+   and backfill completely using step 6 while no watch for that room is running.
+2. Upgrade ze, back up its private production config, set `allowDynamicRooms:true`
+   and restart. Keep the existing explicit room/channel allowlists unchanged.
+3. Ensure the GAS reader falls back to Slack while watch registration is pending.
+   When the per-room registrations and reconciliation are verified, opt GAS in
+   with `ZE_GROUP_ROOMS=*` on the existing deployment. New rooms then register
+   during normal create; recent rooms created before the switch retry in scan.
+4. Verify a new room receives a successful watch, correct viewer authorization,
+   complete Slack/ze history, SSE, head/final callbacks, no pending notification.
+   If a new room does not register, keep its current GAS reader, diagnose and
+   roll back the feature flag rather than granting access to an unknown room.
+5. The existing GAS `scanGroupMentions` continues to adopt direct Slack mentions
+   and collect/relay responses from agent routes. It is not a redundant transport
+   and must not be stopped as part of storage/read-path rollout.
+
 ## Rollback to the existing GAS route
 
 Order: GAS flag → ze `enabled:false` → data (06 `--rollback`).
