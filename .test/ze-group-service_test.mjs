@@ -29,7 +29,7 @@ function fakeSlack() {
     if (state.fail === 'partial') { res.writeHead(200); return res.end(JSON.stringify({ok: true, messages: state.messages.slice(0, 1), has_more: true})); }
     const oldest = u.searchParams.get('oldest');
     state.oldestSeen.push(oldest);
-    const all = state.messages.filter(m => !oldest || Number(m.ts) >= Number(oldest) || m.ts === THREAD);
+    const all = state.messages.filter(m => !oldest || Number(m?.ts) >= Number(oldest) || m?.ts === THREAD);
     const start = Number(u.searchParams.get('cursor') ?? 0);
     const page = all.slice(start, start + state.pageSize);
     const more = start + state.pageSize < all.length;
@@ -329,6 +329,8 @@ test('dynamic registration requires signed GAS, allowed channel and exact mapped
     assert.equal((await gas(b.base,'POST',p,input,clock)).status,409);
     assert.equal((await view(b.base,`/rooms/${OTHER}/messages`,dynamicToken(OTHER,clock))).status,404);
     slack.state.messages=[{...mappedRoot,text:mappedRoot.text.replace(OTHER,ROOM)},reply];
+    assert.equal((await gas(b.base,'POST',p,input,clock)).status,409);
+    slack.state.messages=[mappedRoot,null];
     assert.equal((await gas(b.base,'POST',p,input,clock)).status,409);
     slack.state.messages=[mappedRoot, {...reply,thread_ts:'1798426045.126329'}];
     assert.equal((await gas(b.base,'POST',p,input,clock)).status,409);

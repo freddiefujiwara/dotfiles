@@ -165,12 +165,12 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
       if (!(e instanceof SlackReadError)) throw e;
       return {ok:false,status:503,error:e.message};
     }
-    const root = messages.filter(m => m.ts === input.thread_ts);
+    const root = messages.filter(m => m?.ts === input.thread_ts);
     if (root.length !== 1 || !authorOf.managed(root[0], input.room_id)?.skip
-      || messages.some(m => m.ts !== input.thread_ts && m.thread_ts !== input.thread_ts)) {
+      || messages.some(m => m?.ts !== input.thread_ts && m?.thread_ts !== input.thread_ts)) {
       return {ok:false,status:409,error:'unverified room root'};
     }
-    const key = addWatch({...input, registered:true});
+    const key = addWatch({room_id:input.room_id,channel_id:input.channel_id,thread_ts:input.thread_ts,registered:true});
     // Use the same complete verified read, without a second Slack request.
     const r = await fullReconcile(key, 'register', messages);
     if (!r.ok) { watches.delete(key); return {ok:false,status:r.status ?? 503,error:r.error,reconcile:{ok:false,error:r.error}}; }
@@ -183,7 +183,7 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
 
   async function watchKnown(input) {
       const bad = validWatch(input); if (bad) return bad;
-      const key = addWatch(input);
+      const key = addWatch({room_id:input.room_id,channel_id:input.channel_id,thread_ts:input.thread_ts});
       // Re-watch after final/stop (new activity in the room) revives the watch.
       const w0 = watches.get(key);
       if (w0.stopped || w0.finalAt !== null) { w0.stopped = false; w0.finalAt = null; w0.nextFullAt = 0; collector.revive(key); }
@@ -200,7 +200,7 @@ export function createService({config, secrets, fetchImpl = fetch, now = () => D
     },
     async final(input) {
       const bad = validWatch(input); if (bad) return bad;
-      const key = addWatch(input);
+      const key = addWatch({room_id:input.room_id,channel_id:input.channel_id,thread_ts:input.thread_ts});
       const r = await serial(key, () => fullReconcile(key, 'final'));
       if (!r.ok) return {ok:false,status:r.status ?? 503,error:r.error,reconcile:{ok:false,error:r.error}};
       const w = watches.get(key);
