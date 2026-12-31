@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import {randomBytes, createHash} from 'node:crypto';
+import {randomBytes, createHash, createHmac} from 'node:crypto';
 import {sign} from '../prototype/ze-group/auth.mjs';
 import {createService, loadConfig} from '../prototype/ze-group/service.mjs';
 import {STOP_AFTER_FINAL_MS} from '../prototype/ze-group/slack-collect.mjs';
@@ -29,7 +29,7 @@ function fakeSlack() {
     if (state.fail === 'partial') { res.writeHead(200); return res.end(JSON.stringify({ok: true, messages: state.messages.slice(0, 1), has_more: true})); }
     const oldest = u.searchParams.get('oldest');
     state.oldestSeen.push(oldest);
-    const all = state.messages.filter(m => !oldest || Number(m.ts) >= Number(oldest) || m.ts === THREAD);
+    const all = state.messages.filter(m => !oldest || Number(m?.ts) >= Number(oldest) || m?.ts === THREAD);
     const start = Number(u.searchParams.get('cursor') ?? 0);
     const page = all.slice(start, start + state.pageSize);
     const more = start + state.pageSize < all.length;
@@ -237,7 +237,7 @@ test('loadConfig: private config and secrets required, isolation lists required'
   const {config, secrets} = loadConfig(cfg);
   assert.equal(config.reconcileIntervalMs, 900000);
   assert.equal(secrets.slackToken, null);
-  for (const bad of [{allowRooms: []}, {allowChannels: ['general']}, {listenPort: 80}, {mode: ''}]) {
+  for (const bad of [{allowRooms: []}, {allowDynamicRooms:'true'}, {allowChannels: ['general']}, {listenPort: 80}, {mode: ''}]) {
     fs.writeFileSync(cfg, JSON.stringify({...base, ...bad}));
     assert.throws(() => loadConfig(cfg), undefined, JSON.stringify(bad));
   }
@@ -301,4 +301,66 @@ test('full reconciliation conflicts/invalid rows fail watch, final and stop with
     assert.ok(logs.some(l=>l.event==='reconcile'&&l.why==='stop'&&!l.ok&&l.conflict===1));
     assert.ok(!JSON.stringify(logs).includes('synthetic message'));
   } finally {await svc.stop(); slack.srv.close();}
+});
+
+// All-room mode: a new signed watch may prove and bind its own managed
+// Slack root, but neither a bearer nor a raw room ID authorizes access.
+const dynamicToken = (room, clock) => {
+  const exp = Math.floor(clock.now()/1000)+600;
+  const p = Buffer.from(JSON.stringify({v:1,room,exp})).toString('base64url');
+  return p + '.' + createHmac('sha256',SECRET).update(`viewer\n${room}\n${exp}`).digest('hex');
+};
+test('dynamic registration requires signed GAS, allowed channel and exact mapped root; persists and restores', async () => {
+  const slack = await fakeSlack(), clock = clockAt(1798426300000), dataDir = privDir();
+  const mappedRoot = smsg(THREAD,'/ai グループ: synthetic\n\n[/ai-group:root:'+OTHER+']',{bot_id:'BOWNER'});
+  const reply = smsg('1798426100.000101','hello');
+  const over = {allowDynamicRooms:true,authors:{BOWNER:'user'}};
+  const b = await boot({slack,clock,dataDir,over});
+  const input = {...watchBody,room_id:OTHER};
+  const p = `/rooms/${OTHER}/watch`;
+  let second, off, third;
+  try {
+    assert.equal((await view(b.base,`/rooms/${OTHER}/messages`,dynamicToken(OTHER,clock))).status,404);
+    assert.equal((await fetch(b.base+p,{method:'POST',body:JSON.stringify(input)})).status,404);
+    assert.equal((await gas(b.base,'POST',p,{...input,channel_id:'C0000000000'},clock)).status,400);
+    assert.equal((await gas(b.base,'POST',`/rooms/${OTHER}/final`,input,clock)).status,404);
+    assert.equal(slack.state.calls,0);
+    slack.state.messages=[{...mappedRoot,bot_id:'UNMAPPED'},reply];
+    assert.equal((await gas(b.base,'POST',p,input,clock)).status,409);
+    assert.equal((await view(b.base,`/rooms/${OTHER}/messages`,dynamicToken(OTHER,clock))).status,404);
+    slack.state.messages=[{...mappedRoot,text:mappedRoot.text.replace(OTHER,ROOM)},reply];
+    assert.equal((await gas(b.base,'POST',p,input,clock)).status,409);
+    slack.state.messages=[mappedRoot,null];
+    assert.equal((await gas(b.base,'POST',p,input,clock)).status,409);
+    slack.state.messages=[mappedRoot, {...reply,thread_ts:'1798426045.126329'}];
+    assert.equal((await gas(b.base,'POST',p,input,clock)).status,409);
+    slack.state.messages=[mappedRoot,reply]; slack.state.fail='partial';
+    assert.equal((await gas(b.base,'POST',p,input,clock)).status,503);
+    assert.equal((await view(b.base,`/rooms/${OTHER}/messages`,dynamicToken(OTHER,clock))).status,404);
+    slack.state.fail=null;
+    const r=await gas(b.base,'POST',p,input,clock); assert.equal(r.status,200);
+    assert.equal((await r.json()).reconcile.head_seq,1);
+    const records=JSON.parse(fs.readFileSync(path.join(dataDir,'watches.json'),'utf8'));
+    assert.deepEqual(records.map(w=>[w.room_id,w.channel_id,w.thread_ts,w.registered]),[[OTHER,CH,THREAD,true]]);
+    const visible=await view(b.base,`/rooms/${OTHER}/messages`,dynamicToken(OTHER,clock));
+    assert.equal(visible.status,200); assert.deepEqual((await visible.json()).messages.map(m=>m.body),['hello']);
+    assert.equal((await view(b.base,`/rooms/${OTHER}/messages`,dynamicToken(ROOM,clock))).status,403);
+    assert.equal((await view(b.base,`/rooms/${OTHER}/messages`,VIEW)).status,403);
+    assert.equal((await gas(b.base,'POST',p,{...input,thread_ts:'1798426045.126329'},clock)).status,409);
+    assert.equal((await gas(b.base,'POST',`/rooms/${OTHER}/messages`,{room_id:OTHER,channel_id:'C0000000000',thread_ts:THREAD},clock)).status,400);
+    assert.equal((await gas(b.base,'POST',`/rooms/${OTHER}/final`,input,clock)).status,200);
+    await b.svc.stop();
+    second=await boot({slack,clock,dataDir,over});
+    assert.equal((await view(second.base,`/rooms/${OTHER}/messages`,dynamicToken(OTHER,clock))).status,200);
+    await second.svc.stop();
+    off=await boot({slack,clock,dataDir,over:{...over,allowDynamicRooms:false}});
+    assert.equal((await view(off.base,`/rooms/${OTHER}/messages`,dynamicToken(OTHER,clock))).status,404);
+    assert.equal((await gas(off.base,'POST',p,input,clock)).status,404);
+    await off.svc.stop();
+    third=await boot({slack,clock,dataDir,over});
+    assert.equal((await view(third.base,`/rooms/${OTHER}/messages`,dynamicToken(OTHER,clock))).status,200);
+  } finally {
+    await Promise.allSettled([b.svc,second?.svc,off?.svc,third?.svc].filter(Boolean).map(s=>s.stop()));
+    slack.srv.close();
+  }
 });

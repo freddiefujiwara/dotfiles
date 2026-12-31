@@ -23,7 +23,7 @@ function readBody(req) {
 // handles HMAC-only POST /rooms/:id/watch and /final; `health()` backs GET /healthz.
 // `allowOrigins`: exact browser origins (e.g. https://freddiefujiwara.com) allowed to read
 // cross-origin. Only GET messages/events with an Authorization header; no cookies/credentials.
-export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 25000, allowRoom = () => true, control = null, health = null, allowOrigins = []}) {
+export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 25000, allowRoom = () => true, allowRegistration = () => false, allowMessage = () => true, control = null, health = null, allowOrigins = []}) {
   const origins = new Set(allowOrigins);
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://ze.invalid');
@@ -45,12 +45,18 @@ export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 2
     }
     if (health && req.method === 'GET' && url.pathname === '/healthz') return json(res, 200, health());
     const m = /^\/rooms\/([^/]+)\/(messages|events|delivery|watch|final)$/.exec(url.pathname);
-    if (!m || !validRoom(m[1]) || !allowRoom(m[1])) return json(res, 404, {ok: false, error: 'not found'});
+    if (!m || !validRoom(m[1])) return json(res, 404, {ok: false, error: 'not found'});
     const [, room, what] = m;
+    // Registration is the only route reachable for a not-yet-registered room,
+    // and only through the same signed GAS control surface. Viewer bearer
+    // tokens do not make a room exist or authorize registration.
+    const registration = !allowRoom(room) && req.method === 'POST' && what === 'watch' && allowRegistration(room);
+    if (!allowRoom(room) && !registration) return json(res, 404, {ok: false, error: 'not found'});
     if ((what === 'watch' || what === 'final') && !control) return json(res, 404, {ok: false, error: 'not found'});
     let body = '';
     try { body = await readBody(req); } catch { return json(res, 413, {ok: false, error: 'too large'}); }
     const isGas = 'x-ze-signature' in req.headers;
+    if (registration && !isGas) return json(res, 404, {ok: false, error: 'not found'});
     const auth = isGas
       ? verifyHmac({method: req.method, path: url.pathname + url.search, headers: req.headers, body})
       : authorizeUser(req.headers, room);
@@ -82,6 +88,7 @@ export function createServer({ledger, verifyHmac, authorizeUser, heartbeatMs = 2
         const r = await control[what](input);
         return json(res, r.status ?? (r.ok ? 200 : 400), r);
       }
+      if (what === 'messages' && !allowMessage(room, input)) return json(res, 400, {ok:false,error:'room binding mismatch'});
       const r = what === 'messages' ? ledger.upsert(input) : ledger.setDelivery(input);
       // Callback replies carry metadata only. client_message_id is the stored id: when Slack
       // collection got there first it is `slack:<channel>:<ts>`, and GAS must use that for delivery.

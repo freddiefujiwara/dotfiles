@@ -14,7 +14,10 @@ import {sign} from '../auth.mjs';
 import {migrate, rollback, slackWebReplies, authorResolver} from '../migrate.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROOM = randomBytes(16).toString('hex'), OTHER = '0'.repeat(32), CH = 'C0STAGEF01', THREAD = '1798500000.000100';
+// Keep the staged thread inside the production 48-hour watch lifetime.
+const startTs = Math.floor(Date.now() / 1000) - 60;
+const ts = n => `${startTs+n}.000100`;
+const ROOM = randomBytes(16).toString('hex'), OTHER = '0'.repeat(32), CH = 'C0STAGEF01', THREAD = ts(0);
 const P = {slack: 18942, gas: 18943, ze: 18941};
 const SLACK = `http://127.0.0.1:${P.slack}`, GAS = `http://127.0.0.1:${P.gas}`, ZE = `http://127.0.0.1:${P.ze}`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -72,7 +75,7 @@ try {
 
   // F1 production-shaped config: 1 room / 1 channel, authors + gasCallbackUrl, 0600 files.
   await ctl(SLACK, 'post', {ts: THREAD, text: 'parent'});
-  for (let i = 1; i <= 3; i++) await ctl(SLACK, 'post', {ts: `179850000${i}.000100`, thread_ts: THREAD, text: `m${i}`, ...(i === 2 ? {bot_id: 'B0STAGEMUSE'} : {})});
+  for (let i = 1; i <= 3; i++) await ctl(SLACK, 'post', {ts: ts(i), thread_ts: THREAD, text: `m${i}`, ...(i === 2 ? {bot_id: 'B0STAGEMUSE'} : {})});
   await startSvc();
   const h0 = await health();
   check('F1_config_production_1room_1channel', h0.mode === 'production' && config.allowRooms.length === 1 && config.allowChannels.length === 1 &&
@@ -99,7 +102,7 @@ try {
 
   // F4 GAS outage: Slack collection keeps going, callbacks queue, then drain with the newest head.
   await ctl(GAS, 'fail', {on: true});
-  await ctl(SLACK, 'post', {ts: '1798500004.000100', thread_ts: THREAD, text: 'm4'});
+  await ctl(SLACK, 'post', {ts: ts(4), thread_ts: THREAD, text: 'm4'});
   await until(async () => (await list()).head_seq > head1);
   const during = {head_seq: (await list()).head_seq, pending: (await health()).gas_notify_pending};
   await ctl(GAS, 'fail', {on: false});
@@ -108,19 +111,19 @@ try {
 
   // F5 restart: watches persisted, full read at start (edit/delete/new made while down are caught).
   await stopSvc();
-  await ctl(SLACK, 'delete', {ts: '1798500003.000100'});
-  await ctl(SLACK, 'post', {ts: '1798500005.000100', thread_ts: THREAD, text: 'm5'});
+  await ctl(SLACK, 'delete', {ts: ts(3)});
+  await ctl(SLACK, 'post', {ts: ts(5), thread_ts: THREAD, text: 'm5'});
   await startSvc();
-  await until(async () => (await list()).messages.some(m => m.slack_ts === '1798500005.000100'));
+  await until(async () => (await list()).messages.some(m => m.slack_ts === ts(5)));
   const l5 = await list(), ts5 = l5.messages.map(m => m.slack_ts);
-  check('F5_restart_reconcile', (await health()).watches === 1 && l5.messages.find(m => m.slack_ts === '1798500003.000100')?.deleted_at &&
-    ts5.includes('1798500005.000100') && ts5.length === new Set(ts5).size, {head_seq: l5.head_seq, rows: l5.messages.length});
+  check('F5_restart_reconcile', (await health()).watches === 1 && l5.messages.find(m => m.slack_ts === ts(3))?.deleted_at &&
+    ts5.includes(ts(5)) && ts5.length === new Set(ts5).size, {head_seq: l5.head_seq, rows: l5.messages.length});
 
   // F10 loss of an in-memory head notification on restart, with no new Slack
   // changes: replay exactly one current signed head, not an extra ledger row.
   await until(async () => (await health()).gas_notify_pending === 0);
   await ctl(GAS, 'fail', {on: true});
-  await ctl(SLACK, 'post', {ts: '1798500007.000100', thread_ts: THREAD, text: 'm7'});
+  await ctl(SLACK, 'post', {ts: ts(7), thread_ts: THREAD, text: 'm7'});
   const queuedHead = await until(async () => (await list()).head_seq > l5.head_seq &&
     (await health()).gas_notify_pending > 0);
   const h10 = (await list()).head_seq, rows10 = (await list()).messages.length;
@@ -170,7 +173,7 @@ try {
 
   // F8 06 dry-run → --apply --snapshot-dir (collector stopped) → --rollback, byte-identical.
   await stopSvc(); // collector for this room stopped (RUNBOOK: stop the watch first)
-  await ctl(SLACK, 'post', {ts: '1798500006.000100', thread_ts: THREAD, text: 'm6'});
+  await ctl(SLACK, 'post', {ts: ts(6), thread_ts: THREAD, text: 'm6'});
   const file = path.join(dataDir, `${ROOM}.jsonl`), before = fs.readFileSync(file);
   const mig = apply => migrate({dir: dataDir, room_id: ROOM, channel_id: CH, thread_ts: THREAD, apply, snapshotDir: apply ? snapDir : null,
     slackReplies: slackWebReplies(slackToken, fetch, SLACK), authorOf: authorResolver(config.authors)});
